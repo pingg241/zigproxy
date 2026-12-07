@@ -72,7 +72,7 @@ pub fn load() LoadError!WinDivert {
         .{ "setParamFn", "WinDivertSetParam" },
     }) |f| {
         const proc = GetProcAddress(dll, f[1]) orelse return error.WinDivertMissing;
-        @field(self, f[0]) = @ptrCast(proc);
+        @field(self, f[0]) = @ptrCast(@alignCast(proc));
     }
     // The library stays loaded for the life of the process.
     return self;

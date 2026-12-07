@@ -71,6 +71,9 @@ pub fn build(b: *std.Build) void {
     }) });
     const e2e_options = b.addOptions();
     e2e_options.addOptionPath("client", e2e_client.getEmittedBin());
+    // Without root or administrator the end-to-end tests skip; CI, which
+    // claims to verify interception, sets this so they fail instead.
+    e2e_options.addOption(bool, "required", b.option(bool, "e2e-required", "End-to-end tests fail, not skip, without privileges") orelse false);
 
     // Every suite is its own test binary and its own step, so a crash in one
     // cannot hide the results of the others: `zig build test` runs them all

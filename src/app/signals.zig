@@ -40,6 +40,14 @@ pub fn wait(io: Io) Event {
     }
 }
 
+/// Delivers an event as if a signal had: the program's own way to stop.
+pub fn request(event: Event) void {
+    raise(switch (event) {
+        .stop => stop_bit,
+        .reload => reload_bit,
+    });
+}
+
 fn raise(bit: u32) void {
     _ = pending.fetchOr(bit, .release);
     waker.futexWake(u32, &pending.raw, 1);

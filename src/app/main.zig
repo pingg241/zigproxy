@@ -120,11 +120,28 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
     try tasks.concurrent(io, Relay.run, .{ &relay, io, &listener });
-    try tasks.concurrent(io, Interceptor.run, .{ &interceptor, io, e });
+    var failed: std.atomic.Value(bool) = .init(false);
+    try tasks.concurrent(io, supervised(Interceptor), .{ &interceptor, io, e, &failed });
     log.info("relaying on port {d}", .{listener.port()});
 
     while (signals.wait(io) == .reload) reload(gpa, io, path, e, &interceptor, port);
+    if (failed.load(.acquire)) return error.InterceptionFailed;
     log.info("stopping", .{});
+}
+
+/// Runs an interceptor's ongoing work. If interception fails (the platform
+/// logs why), the program stops: going on would look like protection while
+/// traffic flows uninspected.
+fn supervised(comptime I: type) fn (*I, Io, *Engine, *std.atomic.Value(bool)) Io.Cancelable!void {
+    return struct {
+        fn run(interceptor: *I, io: Io, e: *Engine, failed: *std.atomic.Value(bool)) Io.Cancelable!void {
+            interceptor.run(io, e) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                failed.store(true, .release);
+                signals.request(.stop);
+            };
+        }
+    }.run;
 }
 
 fn reload(gpa: Allocator, io: Io, path: []const u8, e: *Engine, interceptor: *Interceptor, port: u16) void {
@@ -152,6 +169,25 @@ fn apply(e: *Engine, interceptor: anytype, config: Config, port: u16) bool {
     };
     e.commit(staged);
     return true;
+}
+
+test "a failed interceptor stops the program" {
+    const t = std.testing;
+    t.log_level = .err;
+    const Failing = struct {
+        fn run(_: *@This(), _: Io, _: *Engine) error{ InterceptionFailed, Canceled }!void {
+            return error.InterceptionFailed;
+        }
+    };
+    var diag: Config.Diagnostic = .{};
+    const e = try Engine.create(t.allocator, t.io, try .parse(t.allocator, "{}", &diag));
+    defer e.destroy();
+    signals.install(t.io);
+    var failing: Failing = .{};
+    var failed: std.atomic.Value(bool) = .init(false);
+    try supervised(Failing)(&failing, t.io, e, &failed);
+    try t.expect(failed.load(.acquire));
+    try t.expectEqual(signals.Event.stop, signals.wait(t.io));
 }
 
 test "a reload applies entirely or not at all" {

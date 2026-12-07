@@ -8,7 +8,7 @@ set -u
 prefix=${1:?usage: run-suites.sh <prefix> [zig build args...]}
 shift
 
-mapfile -t suites < <(zig build -l | awk -v p="$prefix-" 'index($1, p) == 1 { print $1 }')
+mapfile -t suites < <(zig build -l "$@" | awk -v p="$prefix-" 'index($1, p) == 1 { print $1 }')
 if [ ${#suites[@]} -eq 0 ]; then echo "no $prefix-* steps" >&2; exit 1; fi
 
 passed=() failed=()

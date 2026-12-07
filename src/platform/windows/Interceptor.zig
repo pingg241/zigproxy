@@ -36,8 +36,11 @@ loopback: std.atomic.Value(bool),
 scope: ?[]const u8,
 self_pid: u32,
 buffers: *[2][WinDivert.mtu_max]u8,
+/// Set when packets can no longer be moved.
+failed: Io.Event = .unset,
 
 pub const InitError = WinDivert.LoadError || WinDivert.OpenError || std.mem.Allocator.Error;
+pub const RunError = error{InterceptionFailed} || Io.Cancelable;
 
 pub fn init(io: Io, options: Options) InitError!Interceptor {
     _ = io;
@@ -83,8 +86,10 @@ pub fn setLoopback(it: *Interceptor, on: bool) error{}!void {
     it.loopback.store(on, .monotonic);
 }
 
-/// Moves packets, and learns host names, until canceled.
-pub fn run(it: *Interceptor, io: Io, e: *engine.Engine) Io.Cancelable!void {
+/// Moves packets, and learns host names, until canceled. Fails if packets
+/// can no longer be moved: traffic then flows uninspected, so the caller
+/// must not go on as if it were protected.
+pub fn run(it: *Interceptor, io: Io, e: *engine.Engine) RunError!void {
     var loops: Io.Group = .init;
     defer loops.cancel(io);
     // The loops block in the driver, out of reach of cancelation: shutting
@@ -94,13 +99,13 @@ pub fn run(it: *Interceptor, io: Io, e: *engine.Engine) Io.Cancelable!void {
         if (it.dns) |d| d.shutdown();
     }
     loops.concurrent(io, divertLoop, .{ it, io }) catch {
-        log.err("not intercepting: no concurrency", .{});
-        return;
+        log.err("cannot move packets: no concurrency", .{});
+        return error.InterceptionFailed;
     };
     if (it.dns) |d| loops.concurrent(io, sniffLoop, .{ d, &it.buffers[1], e }) catch
         log.warn("not learning host names: no concurrency", .{});
-    var never: Io.Event = .unset;
-    return never.wait(io);
+    try it.failed.wait(io);
+    return error.InterceptionFailed;
 }
 
 fn divertLoop(it: *Interceptor, io: Io) void {
@@ -109,10 +114,9 @@ fn divertLoop(it: *Interceptor, io: Io) void {
         var addr: WinDivert.Address = undefined;
         const bytes = it.divert.recv(&it.buffers[0], &addr) catch |err| switch (err) {
             error.Shutdown => return,
-            // Diverted packets would wait forever: let them through instead.
             error.Unexpected => {
-                log.err("interception stopped: WinDivert failed", .{});
-                return it.divert.shutdown();
+                log.err("WinDivert failed: no longer intercepting", .{});
+                return it.failed.set(io);
             },
         };
         const p = ip.Packet.parse(bytes) orelse {
@@ -123,14 +127,18 @@ fn divertLoop(it: *Interceptor, io: Io) void {
             it.mutex.lockUncancelable(io);
             defer it.mutex.unlock(io);
             const now = Io.Clock.awake.now(io).toSeconds();
-            break :verdict it.reflector.divert(now, p, addr.bits.outbound, it.loopback.load(.monotonic), it);
+            const seen: Reflector.Seen = .{ .outbound = addr.bits.outbound, .loopback = addr.bits.loopback };
+            break :verdict it.reflector.divert(now, p, seen, it.loopback.load(.monotonic), it);
         };
         switch (verdict) {
             .pass => it.send(bytes, &addr),
             .drop => {},
             .reflect => it.reflect(p.bytes, &addr),
-            .refuse => {
-                log.warn("refused a connection to {f}: no relay-side port free", .{fmtEndpoint(p.dst())});
+            .refuse => |why| {
+                log.warn("refused a connection to {f} port {d}: {s}", .{ fmtEndpoint(p.dst()), p.dst().port, switch (why) {
+                    .unknown_owner => "could not tell which process opened it",
+                    .no_port => "no relay-side port free",
+                } });
                 it.reflect(ip.refuse(p, &reset).bytes, &addr);
             },
         }
@@ -150,16 +158,15 @@ fn send(it: *Interceptor, bytes: []const u8, addr: *const WinDivert.Address) voi
     it.divert.send(bytes, addr) catch log.debug("a packet could not be injected", .{});
 }
 
-/// For `Reflector`: the process a new connection is intercepted for.
-pub fn owner(it: *Interceptor, key: Nat.Key) ?u32 {
-    const pid = it.table.pid(key.app, key.dst) orelse return null;
-    // The relay's own connections, and the kernel's (System is 4).
-    if (pid == it.self_pid or pid <= 4) return null;
-    if (it.scope) |scope| {
-        var buf: [1024]u8 = undefined;
-        if (!core.rule.processMatches(scope, owners.exePath(pid, &buf))) return null;
-    }
-    return pid;
+/// For `Reflector`: who opened a new connection.
+pub fn owner(it: *Interceptor, key: Nat.Key) Reflector.Owner {
+    const pid = it.table.pid(key.app, key.dst) orelse return .unknown;
+    var buf: [1024]u8 = undefined;
+    const exe = if (it.scope != null) owners.exePath(pid, &buf) else "";
+    const judged = Reflector.judge(pid, it.self_pid, it.scope, exe);
+    if (judged == .excluded and judged.excluded == .unnamed)
+        log.info("process {d} not intercepted: its executable cannot be read", .{pid});
+    return judged;
 }
 
 fn sniffLoop(dns: WinDivert.Handle, buf: []u8, e: *engine.Engine) void {

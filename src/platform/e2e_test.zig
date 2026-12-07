@@ -3,7 +3,8 @@
 //! which routes it by the rules. The relay and the mocks run in this
 //! process, which is never intercepted. Only the helper is in scope: on
 //! Linux it joins a private cgroup, on Windows it is named by its
-//! executable. Needs root or administrator; skipped otherwise.
+//! executable. Needs root or administrator: skipped without, or failed
+//! when built with -De2e-required (as in CI).
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -14,7 +15,8 @@ const testing = std.testing;
 const core = @import("core");
 const engine = @import("engine");
 const mock = @import("mock");
-const client_path = @import("e2e").client;
+const options = @import("e2e");
+const client_path = options.client;
 const Interceptor = switch (builtin.os.tag) {
     .linux => @import("linux/Interceptor.zig"),
     .windows => @import("windows/Interceptor.zig"),
@@ -51,7 +53,7 @@ const Scope = switch (builtin.os.tag) {
         path: []const u8,
 
         fn create(s: *Scope, io: Io) !void {
-            if (linux.geteuid() != 0) return error.SkipZigTest;
+            if (linux.geteuid() != 0) return unprivileged();
             var root_buf: [std.fs.max_path_bytes]u8 = undefined;
             const root = try Interceptor.cgroup2Root(io, &root_buf);
             s.path = try std.fmt.bufPrint(&s.buf, "{s}/zigproxy-e2e-{d}", .{ root, linux.getpid() });
@@ -87,6 +89,19 @@ const Scope = switch (builtin.os.tag) {
     },
 };
 
+fn unprivileged() error{ SkipZigTest, NotPrivileged } {
+    return if (options.required) error.NotPrivileged else error.SkipZigTest;
+}
+
+/// A local port number unlikely to be in use, different for each test run.
+fn sparePort() u16 {
+    const pid: u32 = switch (builtin.os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        else => @intCast(linux.getpid()),
+    };
+    return 40000 + @as(u16, @intCast(pid % 20000));
+}
+
 const Fixture = struct {
     io: Io,
     scope: Scope,
@@ -119,14 +134,19 @@ const Fixture = struct {
             .relay_v6 = f.listener.v6 != null,
             .loopback = true,
             .scope = f.scope.option(),
-        }) catch |err| return if (err == error.AccessDenied) error.SkipZigTest else err;
+        }) catch |err| return if (err == error.AccessDenied) unprivileged() else err;
         errdefer f.interceptor.deinit();
         f.gate = .{ .inner = f.interceptor.origins() };
         f.relay = .{ .engine = f.engine, .origins = .{ .ptr = &f.gate, .lookupFn = Gate.lookup } };
         f.tasks = .init;
         errdefer f.tasks.cancel(io);
         try f.tasks.concurrent(io, Relay.run, .{ &f.relay, io, &f.listener });
-        try f.tasks.concurrent(io, Interceptor.run, .{ &f.interceptor, io, f.engine });
+        try f.tasks.concurrent(io, intercept, .{ &f.interceptor, io, f.engine });
+    }
+
+    /// A failure has already been logged as an error, which fails the test.
+    fn intercept(it: *Interceptor, io: Io, e: *engine.Engine) Io.Cancelable!void {
+        it.run(io, e) catch |err| if (err == error.Canceled) return error.Canceled;
     }
 
     fn stop(f: *Fixture) void {
@@ -275,7 +295,6 @@ test "a connection to a remote address goes through a SOCKS5 proxy" {
 }
 
 test "two connections from the same local port on different addresses are kept apart" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest; // the helper binds only on Linux
     const io = testing.io;
     var one: mock.Echo = .{ .banner = "one:" };
     var two: mock.Echo = .{ .banner = "two:" };
@@ -291,7 +310,7 @@ test "two connections from the same local port on different addresses are kept a
     defer f.stop();
     // Both connections are accepted before either is looked up.
     f.gate.want = 2;
-    const local_port = 40000 + @as(u16, @intCast(@mod(linux.getpid(), 20000)));
+    const local_port = sparePort();
     const a: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = local_port } };
     const b: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = local_port } };
     var child_a = try f.spawn(server_one.address(), "a", a);

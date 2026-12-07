@@ -50,9 +50,13 @@ jobs:
           echo "$WINDIVERT_SHA256  $RUNNER_TEMP/windivert.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/windivert.zip" -d "$RUNNER_TEMP"
           echo "WINDIVERT_ARG=-Dwindivert=$RUNNER_TEMP/WinDivert-$WINDIVERT_VERSION-A/x64" >> "$GITHUB_ENV"
+      # End-to-end tests need root (Linux) or administrator (the Windows
+      # runner's default) and must fail here rather than skip.
       - name: Test suites
         shell: bash
-        run: ci/run-suites.sh test ${WINDIVERT_ARG:-}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then as_root=(sudo -E env "PATH=$PATH"); fi
+          "${as_root[@]}" ci/run-suites.sh test -De2e-required ${WINDIVERT_ARG:-}
 
   # Targets without a runner here (macOS) or another CPU: compile only.
   cross-compile:

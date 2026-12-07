@@ -72,9 +72,15 @@ The decisions (`Reflector`) are separate from WinDivert, so they are
 tested on any system; the interceptor only moves packets. The relay
 listens on every address, because a reflected connection arrives at the
 address the application used, and the packet filter drops anything for
-the relay port that this program did not inject. The relay's own
-connections, the kernel's, and those of processes that cannot be named
-are never reflected.
+the relay port that this program did not inject.
+
+Each new connection's owner is looked up once, at its SYN. This program's
+own connections, the kernel's, and (with a process scope) those of
+processes outside it or whose executable cannot be read are passed
+through. A connection whose owner cannot be found at all is reset and
+logged: passing it would bypass the rules, and reflecting it could loop
+the relay into itself. If WinDivert fails while running, the program
+stops with an error rather than carry on without interception.
 
 ## Host names
 
@@ -117,9 +123,11 @@ refused rather than dialed without a deadline.
 Every suite is its own test binary and its own build step (`test-<name>`),
 so one failure never hides another; `ci/run-suites.sh` runs them in
 isolation and each test is bounded by a timeout. The relay suite runs real
-sockets end to end against mock SOCKS5 and HTTP proxies. On Linux,
-`e2e` adds real interception (root or administrator): a helper process,
-the only one in scope, connects to mock servers by their own addresses and
-to an address nothing answers at, reached only through a proxy. It runs on
-Linux, and on Windows given WinDivert (`-Dwindivert=<dir>`; CI fetches a
-pinned release).
+sockets end to end against mock SOCKS5 and HTTP proxies. `e2e` adds real
+interception: a helper process, the only one in scope, connects to mock
+servers by their own addresses, to an address nothing answers at (reached
+only through a proxy), and twice from the same local port to different
+servers. It runs on Linux, and on Windows given WinDivert
+(`-Dwindivert=<dir>`; CI fetches a pinned release). It needs root or
+administrator and skips without, unless built with `-De2e-required`, as
+CI does, so missing privileges fail the run.
