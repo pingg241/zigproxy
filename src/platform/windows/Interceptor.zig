@@ -170,6 +170,7 @@ fn divertLoop(it: *Interceptor, io: Io, datagrams: *UdpRelay) void {
                 log.warn("refused a connection to {f} port {d}: {s}", .{ fmtEndpoint(p.dst()), p.dst().port, switch (why) {
                     .unknown_owner => "could not tell which process opened it",
                     .no_port => "no relay-side port free",
+                    .no_ipv6_relay => "the relay could not listen on IPv6",
                 } });
                 it.reflect(ip.refuse(p, &reset).bytes, &addr);
             },

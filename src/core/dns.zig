@@ -119,8 +119,8 @@ fn skipName(msg: []const u8, at: usize) ParseError!usize {
 /// (browsers about a minute), so for at least `grace_s` the name is still
 /// kept, but only as a hint for matching rules; the address stays the
 /// destination. An address that answers for two different names while both
-/// are kept (a CDN, a shared host) is ambiguous and has no name until both
-/// expire, so a rule is never applied to the wrong site. Holds the newest
+/// are kept (a CDN, a shared host) is ambiguous and has no name until all
+/// but one have expired, so a rule is never applied to the wrong site. Holds the newest
 /// `capacity` addresses; when full, the oldest goes. All memory is reserved
 /// up front, so learning a name never allocates.
 pub fn NameCache(comptime capacity: u16) type {
@@ -148,7 +148,11 @@ pub fn NameCache(comptime capacity: u16) type {
             /// the time the name is kept at all.
             fresh_until_s: i64,
             kept_until_s: i64,
-            ambiguous: bool,
+            /// Another name the address answered for, by hash, and until
+            /// when the last such name is kept: while it is, the address
+            /// has no name.
+            rival: u64,
+            rival_until_s: i64,
         };
 
         pub fn init(gpa: std.mem.Allocator) !Self {
@@ -190,13 +194,23 @@ pub fn NameCache(comptime capacity: u16) type {
 
             if (self.index.get(ip)) |slot| {
                 const e = &self.slots[slot];
-                if (e.kept_until_s > now_s) {
-                    e.ambiguous = e.ambiguous or !std.mem.eql(u8, e.name.slice(), name);
+                const h = std.hash.Wyhash.hash(0, name);
+                const rival_kept = e.rival_until_s > now_s;
+                if (e.kept_until_s <= now_s) {
+                    // Its name is gone; a rival that is still kept stays one.
+                    const old = e.*;
+                    e.* = entry(ip, name, fresh_until_s, kept_until_s);
+                    if (rival_kept and old.rival != h) {
+                        e.rival = old.rival;
+                        e.rival_until_s = old.rival_until_s;
+                    }
+                } else if (std.mem.eql(u8, e.name.slice(), name)) {
                     e.fresh_until_s = @max(e.fresh_until_s, fresh_until_s);
                     e.kept_until_s = @max(e.kept_until_s, kept_until_s);
-                    return;
+                } else {
+                    e.rival = h;
+                    e.rival_until_s = if (rival_kept) @max(e.rival_until_s, kept_until_s) else kept_until_s;
                 }
-                e.* = entry(ip, name, fresh_until_s, kept_until_s);
                 return;
             }
             const slot = if (self.used < capacity) s: {
@@ -217,7 +231,7 @@ pub fn NameCache(comptime capacity: u16) type {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             const e = &self.slots[self.index.get(ip) orelse return null];
-            if (e.ambiguous or e.kept_until_s <= now_s) return null;
+            if (e.kept_until_s <= now_s or e.rival_until_s > now_s) return null;
             out.* = e.name;
             return .{ .name = out.slice(), .fresh = e.fresh_until_s > now_s };
         }
@@ -228,7 +242,8 @@ pub fn NameCache(comptime capacity: u16) type {
                 .name = .{ .len = @intCast(name.len) },
                 .fresh_until_s = fresh_until_s,
                 .kept_until_s = kept_until_s,
-                .ambiguous = false,
+                .rival = 0,
+                .rival_until_s = 0,
             };
             @memcpy(e.name.buf[0..name.len], name);
             return e;
@@ -319,7 +334,7 @@ test "cache learns, expires and evicts" {
     try expectHint(null, false, cache.getAt(io, 1, &name, t + 360));
 }
 
-test "an address shared by two kept names has no name until both expire" {
+test "an address shared by two kept names has no name while both are kept" {
     const io = testing.io;
     var cache: NameCache(4) = try .init(testing.allocator);
     defer cache.deinit(testing.allocator);
@@ -336,4 +351,23 @@ test "an address shared by two kept names has no name until both expire" {
     try expectHint(null, false, cache.getAt(io, 7, &name, t + 529));
     cache.putAt(io, 7, "b.test", 300, t + 530);
     try expectHint("b.test", true, cache.getAt(io, 7, &name, t + 531));
+}
+
+test "a name looked up again and again gets its address back once the other name expires" {
+    const io = testing.io;
+    var cache: NameCache(4) = try .init(testing.allocator);
+    defer cache.deinit(testing.allocator);
+    var name: Name = .{};
+    const t = 1000;
+
+    // b.test once, then a.test every 30 s, and the other way round.
+    for ([_][2][]const u8{ .{ "a.test", "b.test" }, .{ "b.test", "a.test" } }, 0..) |order, ip| {
+        cache.putAt(io, ip, order[0], 60, t);
+        cache.putAt(io, ip, order[1], 60, t + 10);
+        cache.putAt(io, ip, "a.test", 60, t + 30);
+        try expectHint(null, false, cache.getAt(io, ip, &name, t + 31));
+        var at: i64 = t + 60;
+        while (at < t + 300) : (at += 30) cache.putAt(io, ip, "a.test", 60, at);
+        try expectHint("a.test", true, cache.getAt(io, ip, &name, at));
+    }
 }

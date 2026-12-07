@@ -74,11 +74,14 @@ const Layout = struct {
         };
         const header: usize = switch (l.protocol) {
             .udp => 8,
-            .tcp => if (l.len >= l.transport + 14) @as(usize, bytes[l.transport + 12] >> 4) * 4 else return null,
+            .tcp => if (l.len >= l.transport + 20) @as(usize, bytes[l.transport + 12] >> 4) * 4 else return null,
             _ => return null,
         };
+        // A TCP header shorter than its fixed part would put the checksum
+        // past the packet.
+        if (header < 8 or (l.protocol == .tcp and header < 20)) return null;
         l.payload = l.transport + header;
-        if (header < 8 or l.len < l.payload) return null;
+        if (l.len < l.payload) return null;
         return l;
     }
 };
@@ -357,6 +360,12 @@ test "fragments, other protocols and short packets are not parsed" {
     var lying = syn4;
     lying[3] = 0x30; // claims 48 bytes
     try testing.expectEqual(null, Packet.parse(&lying));
+    // A TCP header shorter than 20 bytes, in a packet that ends with it:
+    // its checksum would lie past the end.
+    var stub = syn4;
+    stub[3] = 34;
+    stub[32] = 2 << 4;
+    try testing.expectEqual(null, Packet.parse(stub[0..34]));
 }
 
 test "a SYN is refused with a reset from its destination" {

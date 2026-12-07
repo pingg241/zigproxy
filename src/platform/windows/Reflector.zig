@@ -31,7 +31,7 @@ pub const Verdict = union(enum) {
     reflect,
     /// Answer the application with a reset (`ip.refuse`): passing its new
     /// connection on could bypass the rules.
-    refuse: enum { unknown_owner, no_port },
+    refuse: enum { unknown_owner, no_port, no_ipv6_relay },
 };
 
 /// How the driver saw a packet.
@@ -78,12 +78,14 @@ pub fn divert(r: *Reflector, now_s: i64, p: Packet, seen: Seen, with_loopback: b
         if (!flags.syn or flags.ack) return .pass;
         // To the relay itself: on this host, at the relay's port.
         if (seen.loopback and dst.port == r.relay_port) return .pass;
-        if ((dst.isLoopback() and !with_loopback) or (!dst.isV4() and !r.relay_v6)) return .pass;
+        if (dst.isLoopback() and !with_loopback) return .pass;
         const pid = switch (intercept.owner(key)) {
             .process => |pid| pid,
             .excluded => return .pass,
             .unknown => return .{ .refuse = .unknown_owner },
         };
+        // With nowhere to reflect it, refused rather than let past the rules.
+        if (!dst.isV4() and !r.relay_v6) return .{ .refuse = .no_ipv6_relay };
         break :port r.nat.open(now_s, key, pid) catch return .{ .refuse = .no_port };
     };
     rewrite(p, .{ .addr = dst.addr, .port = port }, .{ .addr = src.addr, .port = r.relay_port });
@@ -201,8 +203,6 @@ test "connections nobody intercepts are left alone" {
         // Straight to the relay, or the relay to a peer it was not given.
         .{ .src = app, .dst = v4(.{ 10, 0, 0, 2 }, test_relay_port), .flags = .{ .syn = true }, .seen = out_local },
         .{ .src = v4(.{ 10, 0, 0, 2 }, test_relay_port), .dst = site, .flags = .{ .ack = true } },
-        // IPv6, while the relay has no IPv6 socket.
-        .{ .src = .{ .addr = @as([15]u8, @splat(0)) ++ [_]u8{2}, .port = 1 }, .dst = .{ .addr = [_]u8{0x20} ++ @as([15]u8, @splat(1)), .port = 443 }, .flags = .{ .syn = true } },
         // Inbound, not to the relay.
         .{ .src = site, .dst = app, .flags = .{ .ack = true }, .seen = in },
     };
@@ -243,6 +243,19 @@ test "with no port free a new connection is refused, not passed" {
     try testing.expectEqual(Verdict.reflect, r.divert(0, tcp(&buf, app, site, .{ .syn = true }), out, false, &owners));
     const other = v4(.{ 10, 0, 0, 2 }, 50001);
     try testing.expectEqual(Verdict{ .refuse = .no_port }, r.divert(0, tcp(&buf, other, site, .{ .syn = true }), out, false, &owners));
+}
+
+test "without an IPv6 relay, an intercepted IPv6 connection is refused, not passed" {
+    var r = try reflector(16);
+    defer r.nat.deinit(testing.allocator);
+    var buf: [60]u8 = undefined;
+    const app6: Endpoint = .{ .addr = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([11]u8, @splat(0)) ++ .{2}, .port = 50000 };
+    const site6: Endpoint = .{ .addr = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([11]u8, @splat(0)) ++ .{1}, .port = 443 };
+    var owners: Owners = .{};
+    try testing.expectEqual(Verdict{ .refuse = .no_ipv6_relay }, r.divert(0, tcp(&buf, app6, site6, .{ .syn = true }), out, false, &owners));
+    // A process outside the scope is not ours to refuse.
+    var others: Owners = .{ .answer = .{ .excluded = .out_of_scope } };
+    try testing.expectEqual(Verdict.pass, r.divert(0, tcp(&buf, app6, site6, .{ .syn = true }), out, false, &others));
 }
 
 test "a connection whose owner cannot be told is refused, not passed" {
