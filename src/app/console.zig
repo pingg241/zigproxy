@@ -13,12 +13,12 @@ const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
 const core = @import("core");
-const engine = @import("engine");
+const engine_mod = @import("engine");
 const options = @import("options");
 
 const Config = core.Config;
-const Engine = engine.Engine;
-const Monitor = engine.Monitor;
+const Engine = engine_mod.Engine;
+const Monitor = engine_mod.Monitor;
 const log = std.log.scoped(.console);
 
 pub const Event = enum { stop, reload };
@@ -517,7 +517,7 @@ fn call(c: *Console, text: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-const auth = "Host: 127.0.0.1:7080\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n";
+const auth_headers = "Host: 127.0.0.1:7080\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n";
 
 test "the API needs the token and a loopback Host" {
     var diag: Config.Diagnostic = .{};
@@ -535,8 +535,8 @@ test "the API needs the token and a loopback Host" {
         .{ "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7080\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdeX\r\n\r\n", "HTTP/1.1 401 " },
         .{ "GET /api/state HTTP/1.1\r\nHost: evil.example:7080\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n", "HTTP/1.1 421 " },
         .{ "GET / HTTP/1.1\r\nHost: evil.example:7080\r\n\r\n", "HTTP/1.1 421 " },
-        .{ "POST /api/stop HTTP/1.1\r\n" ++ auth ++ "Origin: http://evil.example\r\n\r\n", "HTTP/1.1 403 " },
-        .{ "GET /api/nope HTTP/1.1\r\n" ++ auth ++ "\r\n", "HTTP/1.1 404 " },
+        .{ "POST /api/stop HTTP/1.1\r\n" ++ auth_headers ++ "Origin: http://evil.example\r\n\r\n", "HTTP/1.1 403 " },
+        .{ "GET /api/nope HTTP/1.1\r\n" ++ auth_headers ++ "\r\n", "HTTP/1.1 404 " },
         .{ "GET /nope HTTP/1.1\r\nHost: 127.0.0.1:7080\r\n\r\n", "HTTP/1.1 404 " },
     };
     for (cases) |case| {
@@ -546,7 +546,7 @@ test "the API needs the token and a loopback Host" {
     }
     try testing.expectEqual(null, requested);
 
-    const stop = try call(&c, "POST /api/stop HTTP/1.1\r\n" ++ auth ++ "Origin: http://127.0.0.1:7080\r\n\r\n");
+    const stop = try call(&c, "POST /api/stop HTTP/1.1\r\n" ++ auth_headers ++ "Origin: http://127.0.0.1:7080\r\n\r\n");
     defer testing.allocator.free(stop);
     try testing.expectStringStartsWith(stop, "HTTP/1.1 202 ");
     try testing.expectEqual(Event.stop, requested.?);
@@ -570,12 +570,12 @@ test "state reports flows, totals and rule hits as JSON" {
     const snap = e.acquire();
     const decision = snap.config.decide(.{ .transport = .tcp, .dst = core.pattern.ipFromV4(.{ 192, 0, 2, 7 }), .port = 443, .exe = "/usr/bin/curl" });
     snap.count(decision.rule);
-    var counters: engine.stream.Counters = .{};
+    var counters: engine_mod.stream.Counters = .{};
     const h = e.monitor.open(testing.io, .{ .udp = false, .pid = 42, .dst = core.pattern.ipFromV4(.{ 192, 0, 2, 7 }), .port = 443, .exe = "curl", .host = "example.com", .decision = decision }, &counters);
     e.release(snap);
     _ = counters.received.fetchAdd(1234, .monotonic);
 
-    const got = try call(&c, "GET /api/state HTTP/1.1\r\n" ++ auth ++ "\r\n");
+    const got = try call(&c, "GET /api/state HTTP/1.1\r\n" ++ auth_headers ++ "\r\n");
     defer testing.allocator.free(got);
     e.monitor.close(testing.io, h, false);
 
@@ -615,14 +615,14 @@ test "saving validates, writes the file and asks for a reload" {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/config.json", .{dir});
     var c = testConsole(e, path);
 
-    const invalid = try call(&c, "PUT /api/config HTTP/1.1\r\n" ++ auth ++ "\r\n{\"default_proxy\":9}");
+    const invalid = try call(&c, "PUT /api/config HTTP/1.1\r\n" ++ auth_headers ++ "\r\n{\"default_proxy\":9}");
     defer testing.allocator.free(invalid);
     try testing.expectStringStartsWith(invalid, "HTTP/1.1 422 ");
     try testing.expect(std.mem.indexOf(u8, invalid, "default_proxy 9 does not exist") != null);
     try testing.expectEqual(null, requested);
 
     const text = "{\"rules\":[{\"action\":\"block\"}]}";
-    const saved = try call(&c, "PUT /api/config HTTP/1.1\r\n" ++ auth ++ "\r\n" ++ text);
+    const saved = try call(&c, "PUT /api/config HTTP/1.1\r\n" ++ auth_headers ++ "\r\n" ++ text);
     defer testing.allocator.free(saved);
     try testing.expectStringStartsWith(saved, "HTTP/1.1 200 ");
     try testing.expectEqual(Event.reload, requested.?);
@@ -631,7 +631,7 @@ test "saving validates, writes the file and asks for a reload" {
     defer testing.allocator.free(written);
     try testing.expectEqualStrings(text, written);
 
-    const checked = try call(&c, "POST /api/check HTTP/1.1\r\n" ++ auth ++ "\r\n" ++
+    const checked = try call(&c, "POST /api/check HTTP/1.1\r\n" ++ auth_headers ++ "\r\n" ++
         "{\"proxies\":[{\"id\":1,\"type\":\"http\",\"host\":\"h\",\"port\":1}],\"rules\":[{\"action\":\"proxy\"}]}");
     defer testing.allocator.free(checked);
     try testing.expect(std.mem.indexOf(u8, checked, "\"ok\":true,\"summary\":\"1 proxies, 1 rules\"") != null);

@@ -65,7 +65,7 @@ pub const Entry = struct {
     end_ms: i64 = 0,
     udp: bool = false,
     pid: u32 = 0,
-    dst: pattern.Ip = @splat(0),
+    dst: pattern.Ip = 0,
     port: u16 = 0,
     exe: Text(64) = .{},
     host: Text(128) = .{},
@@ -251,7 +251,7 @@ fn newerFirst(_: void, a: Entry, b: Entry) bool {
 
 const testing = std.testing;
 
-fn info(verdict: Config.Verdict, port: u16) Info {
+fn sample(verdict: Config.Verdict, port: u16) Info {
     return .{ .udp = false, .dst = pattern.ipFromV4(.{ 192, 0, 2, 1 }), .port = port, .exe = "curl", .decision = .{ .verdict = verdict, .rule = 0 } };
 }
 
@@ -261,10 +261,10 @@ test "flows are recorded with live byte counts, then their totals" {
     m.* = .{};
     const io = testing.io;
     var c: stream.Counters = .{};
-    const h = m.open(io, info(.direct, 443), &c);
+    const h = m.open(io, sample(.direct, 443), &c);
     _ = c.sent.fetchAdd(10, .monotonic);
     _ = c.received.fetchAdd(20, .monotonic);
-    m.ended(io, info(.block, 80), false);
+    m.ended(io, sample(.block, 80), false);
 
     var out: [4]Entry = undefined;
     var totals: Totals = undefined;
@@ -290,9 +290,9 @@ test "a full monitor reuses the slot that ended longest ago" {
     m.* = .{};
     const io = testing.io;
     var c: stream.Counters = .{};
-    const kept = m.open(io, info(.direct, 1), &c);
-    for (0..capacity - 1) |i| m.ended(io, info(.block, @intCast(i + 2)), false);
-    m.ended(io, info(.block, 9999), false);
+    const kept = m.open(io, sample(.direct, 1), &c);
+    for (0..capacity - 1) |i| m.ended(io, sample(.block, @intCast(i + 2)), false);
+    m.ended(io, sample(.block, 9999), false);
 
     const out = try testing.allocator.alloc(Entry, capacity);
     defer testing.allocator.free(out);
@@ -318,11 +318,11 @@ test "a slot taken from an open flow keeps its bytes in the totals" {
     var counters: [capacity]stream.Counters = @splat(.{});
     var handles: [capacity]Handle = undefined;
     for (&counters, &handles) |*c, *h| {
-        h.* = m.open(io, info(.direct, 1), c);
+        h.* = m.open(io, sample(.direct, 1), c);
         _ = c.sent.fetchAdd(1, .monotonic);
     }
     var extra: stream.Counters = .{};
-    const late = m.open(io, info(.direct, 2), &extra);
+    const late = m.open(io, sample(.direct, 2), &extra);
     m.close(io, handles[0], false); // stale: ignored
     var out: [1]Entry = undefined;
     var totals: Totals = undefined;

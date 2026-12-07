@@ -22,7 +22,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig fmt --check build.zig build.zig.zon src
+      # On failure, show what zig fmt would change, not just the file names.
+      - run: zig fmt --check build.zig build.zig.zon src || { zig fmt build.zig build.zig.zon src; git diff; exit 1; }
 
   # Unit and integration suites. Each suite is its own `zig build` run, so
   # one failure never hides the others; the job fails at the end if any did.
