@@ -110,13 +110,18 @@ pub const Found = struct { rule: Rule, ours: bool };
 pub fn list(gpa: Allocator, io: Io, exe: []const u8) ![]Found {
     var script: Script = .{};
     // A group with no rules is "not found", and a rule removed while it is
-    // read (another run stopping) is passed over; any other error fails.
+    // read (another run stopping) is passed over once asking for it again
+    // says it is not found; any other error fails.
     script.print(
         \\$rules = @(Get-NetFirewallRule -Group '{s}' -ErrorAction SilentlyContinue -ErrorVariable failed)
         \\if ($failed | Where-Object {{ $_.CategoryInfo.Category -ne 'ObjectNotFound' }}) {{ exit 2 }}
         \\foreach ($r in $rules) {{
         \\  try {{ $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter; $x = $r | Get-NetFirewallApplicationFilter }}
-        \\  catch {{ if (Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue) {{ throw }} else {{ continue }} }}
+        \\  catch {{
+        \\    $null = Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue -ErrorVariable gone
+        \\    if ($gone -and $gone[0].CategoryInfo.Category -eq 'ObjectNotFound') {{ continue }}
+        \\    throw
+        \\  }}
         \\  ($r.Name, $r.Direction, $r.Action, $r.Profile, $p.Protocol, ($p.LocalPort -join ','), ($a.LocalAddress -join ','), ($a.RemoteAddress -join ','), $x.Program) -join '|'
         \\}}
     , .{group});
@@ -239,6 +244,8 @@ pub const Script = struct {
         defer gpa.free(ran.stderr);
         if (ran.term != .exited or ran.term.exited != 0) {
             gpa.free(ran.stdout);
+            const said = std.mem.trim(u8, ran.stderr, " \r\n");
+            log.warn("PowerShell failed ({any}): {s}", .{ ran.term, said[0..@min(said.len, 600)] });
             return error.PowerShellFailed;
         }
         return ran.stdout;

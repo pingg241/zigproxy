@@ -530,21 +530,22 @@ test "a crashed run leaves no connection intercepted" {
 }
 
 /// Waits up to 10 s for the helper, in `scope`, to be answered `expect`
-/// by `dst`.
+/// by `dst`. Only a helper that ran to the end counts: one that could not
+/// join the scope or connect fails the test, not passes it as blocked.
 fn untilAnswer(io: Io, scope: *const Scope, dst: net.IpAddress, expect: []const u8) !void {
     var bufs: [2][64]u8 = undefined;
     const argv = [_][]const u8{ client_path, scope.arg(), ip(&bufs[0], dst), port(&bufs[1], dst), "world" };
     const deadline = Io.Clock.awake.now(io).toMilliseconds() + 10_000;
-    while (Io.Clock.awake.now(io).toMilliseconds() < deadline) {
-        var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
+    while (true) {
+        var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .pipe, .stderr = .inherit });
         var out: [256]u8 = undefined;
         var reader = child.stdout.?.reader(io, &.{});
-        const n = reader.interface.readSliceShort(&out) catch 0;
-        _ = child.wait(io) catch {};
+        const n = try reader.interface.readSliceShort(&out);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
         if (std.mem.eql(u8, out[0..n], expect)) return;
+        if (Io.Clock.awake.now(io).toMilliseconds() > deadline) return testing.expectEqualStrings(expect, out[0..n]);
         try io.sleep(.fromMilliseconds(200), .awake);
     }
-    return error.NoSuchAnswer;
 }
 
 const firewall = @import("windows/firewall.zig");

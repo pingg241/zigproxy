@@ -115,6 +115,17 @@ sockets (libproc) for the one with that pair of ends. pf is enabled by
 reference (`pfctl -E`) and released with its token, so a pf the user had
 on stays on, and one they had off goes off again.
 
+The anchor counts only if the main ruleset evaluates `com.apple/*` for
+both redirection and filtering, as macOS's own /etc/pf.conf does; without
+both, a run refuses to start rather than claim to intercept, and says what
+an administrator has to add (it never reloads the ruleset itself). pf's
+rules outlive the process, unlike eBPF links or a WinDivert handle, so one
+run at a time holds a claim: an exclusive lock on /var/run/zigproxy.pf,
+which also keeps its pf token. A second run is refused. A run that was
+killed loses the lock with its process but leaves its token there, and
+the next run clears the anchor and releases that token before it loads
+its own rules; until then, the dead run's rules still redirect.
+
 pf tells sockets apart by user, not process, which sets the limits:
 
 - The relay's own connections are told apart by its user, so that user's
