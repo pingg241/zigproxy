@@ -76,9 +76,11 @@ the relay port that this program did not inject. Windows Firewall would
 still drop those arrivals on any interface but loopback whenever it cannot
 ask the user (a service, or a Public network such as a VPN adapter). So
 while interception runs, a rule allows TCP to the relay port for this
-executable only; it opens nothing the packet filter does not already close,
-and is removed when interception stops (one left by a crash is replaced at
-the next start). If it cannot be added, interception goes on and a warning
+executable only. It is added only once the packet filter is in place and
+removed before the filter goes, so it opens nothing the filter does not
+close; the relay also turns away any peer it has no record of. It is
+removed when interception stops; one left by a crash allows nothing while
+the program is not running and is replaced at the next start. If it cannot be added, interception goes on and a warning
 says why remote connections may time out.
 
 Each new connection's owner is looked up once, at its SYN. This program's
