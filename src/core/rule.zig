@@ -18,7 +18,7 @@ pub const Protocol = enum {
     both,
 
     pub fn covers(p: Protocol, t: Transport) bool {
-        return p == .both or @intFromEnum(p) == @intFromEnum(t);
+        return p == .both or @backingInt(p) == @backingInt(t);
     }
 };
 
@@ -62,13 +62,13 @@ pub const Rule = struct {
     ports: []const PortRange = &.{},
     protocol: Protocol = .both,
     action: Action,
-    /// A proxy rule also takes loopback destinations. Without it loopback
+    /// The rule also takes loopback destinations. Without it loopback
     /// traffic never matches a rule and stays direct.
     localhost: bool = false,
 
     pub fn matches(r: Rule, f: Flow) bool {
         if (!r.enabled or !r.protocol.covers(f.transport)) return false;
-        if (pattern.isLoopback(f.dst) and !(r.localhost and r.action == .proxy)) return false;
+        if (pattern.isLoopback(f.dst) and !r.localhost) return false;
         return r.matchesProcess(f) and r.matchesHost(f) and r.matchesPort(f.port);
     }
 
@@ -135,11 +135,11 @@ test "hosts match by address or by resolved name" {
     try testing.expect(r.usesNames());
 }
 
-test "loopback only matches proxy rules that ask for it" {
+test "loopback only matches rules that ask for it" {
     const any_block: Rule = .{ .action = .block };
     try testing.expect(!any_block.matches(flow("x", "127.0.0.1", 80, null)));
-    const local_proxy: Rule = .{ .action = .{ .proxy = null }, .localhost = true };
-    try testing.expect(local_proxy.matches(flow("x", "::1", 80, null)));
+    const local_block: Rule = .{ .action = .block, .localhost = true };
+    try testing.expect(local_block.matches(flow("x", "::1", 80, null)));
 }
 
 test "protocol, enabled flag and first match" {

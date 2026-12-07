@@ -5,14 +5,26 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // Layers, each importing only the ones below it:
-    //   core   rules, configuration, DNS learning (no I/O)
-    //   proto  proxy handshakes over any reader/writer
+    //   core    rules, configuration, DNS learning (no I/O)
+    //   proto   proxy handshakes over any reader/writer
+    //   engine  the relay: accepting, deciding, dialing, pumping
     const core = b.addModule("core", .{ .root_source_file = b.path("src/core/root.zig"), .target = target });
     const proto = b.addModule("proto", .{
         .root_source_file = b.path("src/proto/root.zig"),
         .target = target,
         .imports = &.{.{ .name = "core", .module = core }},
     });
+    const engine_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "core", .module = core },
+        .{ .name = "proto", .module = proto },
+    };
+    const engine = b.addModule("engine", .{
+        .root_source_file = b.path("src/engine/root.zig"),
+        .target = target,
+        .imports = engine_imports,
+    });
+    // Test doubles: echo server and mock proxies.
+    const mock = b.createModule(.{ .root_source_file = b.path("src/testing/mock.zig"), .target = target });
 
     // Every suite is its own test binary and its own step, so a crash in one
     // cannot hide the results of the others: `zig build test` runs them all
@@ -24,6 +36,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "config", .root = "src/core/Config.zig", .imports = &.{} },
         .{ .name = "dns", .root = "src/core/dns.zig", .imports = &.{} },
         .{ .name = "proto", .root = "src/proto/root.zig", .imports = &.{.{ .name = "core", .module = core }} },
+        .{ .name = "engine", .root = "src/engine/root.zig", .imports = engine_imports },
+        .{ .name = "relay", .root = "src/engine/relay_test.zig", .imports = &.{
+            .{ .name = "core", .module = core },
+            .{ .name = "proto", .module = proto },
+            .{ .name = "mock", .module = mock },
+        } },
     };
     const test_all = b.step("test", "Run every test suite");
     // Compiles everything without running it: the gate for targets this
@@ -45,5 +63,5 @@ pub fn build(b: *std.Build) void {
         test_all.dependOn(&run.step);
         check.dependOn(&t.step);
     }
-    _ = proto;
+    _ = engine;
 }

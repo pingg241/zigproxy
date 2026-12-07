@@ -13,6 +13,15 @@ env:
   ZIG_VERSION: 0.17.1
 
 jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig fmt --check build.zig build.zig.zon src
+
   # Unit and integration suites. Each suite is its own `zig build` run, so
   # one failure never hides the others; the job fails at the end if any did.
   test:

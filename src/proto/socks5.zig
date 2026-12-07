@@ -36,20 +36,20 @@ pub fn associate(r: *Io.Reader, w: *Io.Writer, auth: ?Auth) Error!Bound {
 
 fn request(r: *Io.Reader, w: *Io.Writer, command: Command, target: Target, auth: ?Auth) Error!Bound {
     const method: Method = if (auth != null) .password else .none;
-    try w.writeAll(&.{ version, 1, @intFromEnum(method) });
+    try w.writeAll(&.{ version, 1, @backingInt(method) });
     if (auth) |a| {
         try w.writeAll(&.{ 1, @intCast(a.username.len) });
         try w.writeAll(a.username);
         try w.writeByte(@intCast(a.password.len));
         try w.writeAll(a.password);
     }
-    try w.writeAll(&.{ version, @intFromEnum(command), 0 });
+    try w.writeAll(&.{ version, @backingInt(command), 0 });
     try writeAddress(w, target);
     try w.flush();
 
     const choice = try r.takeArray(2);
     if (choice[0] != version) return error.ProtocolViolation;
-    switch (@as(Method, @enumFromInt(choice[1]))) {
+    switch (@as(Method, @fromBackingInt(@intCast(choice[1])))) {
         .unacceptable => return error.AuthRejected,
         else => |m| if (m != method) return error.ProtocolViolation,
     }
@@ -81,15 +81,15 @@ fn writeAddress(w: *Io.Writer, target: Target) Io.Writer.Error!void {
             var bytes: [16]u8 = undefined;
             std.mem.writeInt(u128, &bytes, a.ip, .big);
             if (pattern.isV4(a.ip)) {
-                try w.writeByte(@intFromEnum(AddressType.ip4));
+                try w.writeByte(@backingInt(AddressType.ip4));
                 try w.writeAll(bytes[12..]);
             } else {
-                try w.writeByte(@intFromEnum(AddressType.ip6));
+                try w.writeByte(@backingInt(AddressType.ip6));
                 try w.writeAll(&bytes);
             }
         },
         .name => |n| {
-            try w.writeAll(&.{ @intFromEnum(AddressType.name), @intCast(n.host.len) });
+            try w.writeAll(&.{ @backingInt(AddressType.name), @intCast(n.host.len) });
             try w.writeAll(n.host);
         },
     }
@@ -97,7 +97,7 @@ fn writeAddress(w: *Io.Writer, target: Target) Io.Writer.Error!void {
 }
 
 fn readBound(r: *Io.Reader) Error!Bound {
-    const ip: pattern.Ip = switch (@as(AddressType, @enumFromInt(try r.takeByte()))) {
+    const ip: pattern.Ip = switch (@as(AddressType, @fromBackingInt(@intCast(try r.takeByte())))) {
         .ip4 => pattern.ipFromV4((try r.takeArray(4)).*),
         .ip6 => pattern.ipFromV6((try r.takeArray(16)).*),
         .name => blk: { // a name we cannot use to send anything; skip it

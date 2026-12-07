@@ -74,15 +74,18 @@ pub fn deinit(c: *Config) void {
 pub fn decide(c: *const Config, f: Flow) Decision {
     if (!c.enabled) return .{ .verdict = .direct };
     const index = rule.firstMatch(c.rules, f) orelse return .{ .verdict = .direct };
-    return .{ .rule = index, .verdict = switch (c.rules[index].action) {
-        .direct => .direct,
-        .block => .block,
-        .proxy => |id| blk: {
-            const p = &c.proxies[if (id) |i| c.proxyIndex(i).? else c.default_proxy.?];
-            // UDP a proxy cannot carry goes direct rather than nowhere.
-            break :blk if (f.transport == .udp and !p.carriesUdp()) .direct else .{ .proxy = p };
+    return .{
+        .rule = index,
+        .verdict = switch (c.rules[index].action) {
+            .direct => .direct,
+            .block => .block,
+            .proxy => |id| blk: {
+                const p = &c.proxies[if (id) |i| c.proxyIndex(i).? else c.default_proxy.?];
+                // UDP a proxy cannot carry goes direct rather than nowhere.
+                break :blk if (f.transport == .udp and !p.carriesUdp()) .direct else .{ .proxy = p };
+            },
         },
-    } };
+    };
 }
 
 pub fn proxyIndex(c: *const Config, id: u32) ?usize {
@@ -193,8 +196,8 @@ fn compileProxies(a: Allocator, specs: []const Spec.ProxySpec, diag: *Diagnostic
         };
         if (s.host.len == 0 or s.port == 0) return fail(diag, "proxy {d} needs a host and a port", .{s.id});
         const auth: ?Endpoint.Auth = if (s.username) |u| .{ .username = u, .password = s.password orelse "" } else null;
-        if (auth) |au| if (kind == .socks5 and (au.username.len > 255 or au.password.len > 255))
-            return fail(diag, "proxy {d}: SOCKS5 credentials are limited to 255 bytes", .{s.id});
+        if (auth) |au| if (au.username.len > 255 or au.password.len > 255)
+            return fail(diag, "proxy {d}: username and password are limited to 255 bytes", .{s.id});
         p.hops = try a.dupe(Endpoint, &.{.{ .kind = kind, .host = s.host, .port = s.port, .auth = auth }});
     }
     for (specs, proxies) |s, *p| {

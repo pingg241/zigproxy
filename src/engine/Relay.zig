@@ -1,0 +1,151 @@
+//! The local TCP endpoint that intercepted connections are redirected to.
+//! For each one it asks the platform where the application meant to go,
+//! applies the rules, and joins the two ends: directly, through a proxy
+//! chain, or not at all.
+
+const Relay = @This();
+
+const std = @import("std");
+const Io = std.Io;
+const net = Io.net;
+const core = @import("core");
+const Engine = @import("Engine.zig");
+const dial = @import("dial.zig");
+const stream = @import("stream.zig");
+const proto_head_max = @import("proto").http.max_head_line;
+
+const pattern = core.pattern;
+const log = std.log.scoped(.relay);
+
+engine: *Engine,
+origins: Origins,
+
+/// Where an intercepted connection was going, and who opened it.
+pub const Origin = struct {
+    dst: pattern.Ip,
+    port: u16,
+    pid: u32 = 0,
+    /// Full path of the executable; "" if unknown.
+    exe: []const u8 = "",
+};
+
+/// Answers "where was this connection going?" for the peer address the relay
+/// accepted it from. Implemented by each platform's interceptor.
+pub const Origins = struct {
+    ptr: *anyopaque,
+    lookupFn: *const fn (ptr: *anyopaque, io: Io, peer: net.IpAddress, exe_buf: []u8) ?Origin,
+
+    pub fn lookup(o: Origins, io: Io, peer: net.IpAddress, exe_buf: []u8) ?Origin {
+        return o.lookupFn(o.ptr, io, peer, exe_buf);
+    }
+};
+
+/// The relay's listening sockets on 127.0.0.1 and, when available, ::1.
+pub const Listener = struct {
+    v4: net.Server,
+    v6: ?net.Server,
+
+    /// The bound port (useful when 0 was asked for).
+    pub fn port(l: *const Listener) u16 {
+        return l.v4.socket.address.getPort();
+    }
+
+    pub fn deinit(l: *Listener, io: Io) void {
+        l.v4.deinit(io);
+        if (l.v6) |*s| s.deinit(io);
+    }
+};
+
+pub fn listen(io: Io, port: u16) net.IpAddress.ListenError!Listener {
+    const v4_addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+    var v4 = try v4_addr.listen(io, .{ .reuse_address = true });
+    errdefer v4.deinit(io);
+    const v6_addr: net.IpAddress = .{ .ip6 = .loopback(v4.socket.address.getPort()) };
+    const v6 = v6_addr.listen(io, .{ .reuse_address = true }) catch |err| blk: {
+        log.warn("not listening on [::1]: {t}", .{err});
+        break :blk null;
+    };
+    return .{ .v4 = v4, .v6 = v6 };
+}
+
+/// Serves connections concurrently until canceled; every connection is torn
+/// down before this returns.
+pub fn run(relay: *Relay, io: Io, listener: *Listener) Io.Cancelable!void {
+    var connections: Io.Group = .init;
+    defer connections.cancel(io);
+    if (listener.v6) |*s| connections.concurrent(io, acceptLoop, .{ relay, io, s, &connections }) catch
+        log.warn("IPv6 relay unavailable: no concurrency", .{});
+    try acceptLoop(relay, io, &listener.v4, &connections);
+}
+
+fn acceptLoop(relay: *Relay, io: Io, server: *net.Server, connections: *Io.Group) Io.Cancelable!void {
+    while (true) {
+        const app = server.accept(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => {
+                log.warn("accept: {t}", .{err});
+                continue;
+            },
+        };
+        connections.concurrent(io, serve, .{ relay, io, app }) catch {
+            log.warn("too busy, dropping a connection", .{});
+            app.close(io);
+        };
+    }
+}
+
+fn serve(relay: *Relay, io: Io, app: net.Stream) void {
+    defer app.close(io);
+    var exe_buf: [1024]u8 = undefined;
+    const origin = relay.origins.lookup(io, app.socket.address, &exe_buf) orelse {
+        log.warn("{f}: no original destination", .{app.socket.address});
+        return;
+    };
+
+    const snap = relay.engine.acquire();
+    defer relay.engine.release(snap);
+    const config = &snap.config;
+
+    var name: core.dns.Name = .{};
+    const flow: core.rule.Flow = .{
+        .transport = .tcp,
+        .dst = origin.dst,
+        .port = origin.port,
+        .exe = origin.exe,
+        .host = relay.engine.names.get(io, origin.dst, &name),
+    };
+    const decision = config.decide(flow);
+    const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict };
+
+    var buffer: [proto_head_max]u8 = undefined;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(config.relay.handshake_timeout_ms), .clock = .awake } };
+    const upstream = dial.dial(io, decision.verdict, flow, timeout, &buffer) catch |err| {
+        if (err == error.Blocked) log.info("{f}", .{desc}) else log.warn("{f}: {t}", .{ desc, err });
+        return;
+    };
+    defer upstream.stream.close(io);
+    log.info("{f}", .{desc});
+
+    if (upstream.early.len > 0) stream.writeAll(io, app, upstream.early) catch return;
+    var counters: stream.Counters = .{};
+    stream.pump(io, app, upstream.stream, .fromSeconds(config.relay.tcp_idle_timeout_s), &counters);
+    log.debug("{f}: closed, {d} bytes sent, {d} received", .{ desc, counters.sent.raw, counters.received.raw });
+}
+
+/// "curl[4242] -> www.example.com:443 (93.184.216.34) via socks"
+const Description = struct {
+    origin: Origin,
+    flow: core.rule.Flow,
+    verdict: core.Config.Verdict,
+
+    pub fn format(d: Description, w: *Io.Writer) Io.Writer.Error!void {
+        const name = d.flow.exeName();
+        try w.print("{s}[{d}] -> ", .{ if (name.len > 0) name else "?", d.origin.pid });
+        if (d.flow.host) |h| try w.print("{s}:{d} ({f})", .{ h, d.flow.port, pattern.fmtIp(d.flow.dst) }) else try w.print("{f}:{d}", .{ pattern.fmtIp(d.flow.dst), d.flow.port });
+        switch (d.verdict) {
+            .direct => try w.writeAll(" direct"),
+            .block => try w.writeAll(" blocked"),
+            .proxy => |p| try w.print(" via {s}", .{if (p.name.len > 0) p.name else "proxy"}),
+        }
+    }
+};
