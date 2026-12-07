@@ -150,7 +150,10 @@ directly, the client using a SOCKS5 proxy itself, and the client
 intercepted by zigproxy under a `direct` rule and under a `proxy` rule
 that goes to the same SOCKS5 proxy. The servers and the proxy run inside
 the benchmark, on loopback, so the numbers show the cost of the relay and
-the redirect, not of a network. Each figure is the median of three runs.
+the redirect, not of a network. The setups take turns, one round each per
+repetition, after one smaller uncounted run of each test. Each figure is
+the median of three rounds; the report also counts the runs that failed,
+lists every run, and the client says where and why a connection failed.
 
 ```sh
 sudo zig build bench -Doptimize=ReleaseSafe                       # Linux, as root
@@ -160,41 +163,48 @@ zig build bench -Doptimize=ReleaseSafe -Dbench-quick -Dbench-reps=1   # a smalle
 
 The **Benchmark** workflow runs it on GitHub's runners (4 vCPUs, shared
 virtual machines) for every push to a `perf/` branch and on demand; the
-report is in the job summary. Numbers move by 20% or more between runs
-there, so compare columns within one run. These are from one run of
-commit 69550c0.
+report is in the job summary. It is not a gate for merging: the same
+commit can measure quite differently from one runner to the next (on
+Windows, 37 to 107 MiB/s for one upload through zigproxy), so compare
+columns within one run, and compare two commits by running both on the
+same machine. These are from one run of commit bc866b5.
 
 **Linux** (AMD EPYC 7763, kernel 7.0):
 
 | | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |
 |---|---:|---:|---:|---:|
-| TCP upload, 1 connection (MiB/s) | 4404 | 1910 | 1675 | 1574 |
-| TCP download, 1 connection (MiB/s) | 2836 | 1700 | 1881 | 1575 |
-| TCP upload, 8 connections (MiB/s) | 8841 | 4231 | 3235 | 2560 |
-| New connections per second | 8658 | 3444 | 2914 | 1830 |
-| Connect + first byte, p50 / p99 (µs) | 79 / 117 | 253 / 306 | 293 / 350 | 489 / 562 |
-| Round trip on an open connection, p50 (µs) | 30 | 68 | 66 | 112 |
-| UDP round trip, p50 (µs) | 33 | | 84 | 122 |
-| UDP flood: delivered (MiB/s), lost | 209, 0% | | 75, 38% | 55, 60% |
+| TCP upload, 1 connection (MiB/s) | 4232 | 1754 | 1644 | 1408 |
+| TCP download, 1 connection (MiB/s) | 2700 | 1941 | 1670 | 1598 |
+| TCP upload, 8 connections (MiB/s) | 8989 | 4093 | 3414 | 2599 |
+| New connections per second | 8074 | 3270 | 2852 | 1841 |
+| Connect + first byte, p50 / p99 (µs) | 86 / 123 | 267 / 322 | 292 / 356 | 481 / 574 |
+| Round trip on an open connection, p50 (µs) | 30 | 68 | 75 | 106 |
+| UDP round trip, p50 (µs) | 33 | | 85 | 120 |
+| UDP flood: delivered (MiB/s), lost | 202, 0% | | 79, 35% | 57, 57% |
 
-zigproxy itself used 0.5 to 0.8 s of CPU per GiB relayed and about 0.35 s
-per 1000 connections. It held 1000 open connections at once, at about
-870 KiB of memory and 3 threads each, and used 4 MiB when idle.
+No run failed. zigproxy itself used 0.5 to 0.75 s of CPU per GiB relayed
+and about 0.35 s per 1000 connections. It held 1000 open connections at
+once, at about 860 KiB of memory and 3 threads each, and used 4 MiB when
+idle.
 
-**Windows** (Windows Server 2025, AMD EPYC 9V45):
+**Windows** (Windows Server 2025, AMD EPYC 7763):
 
 | | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |
 |---|---:|---:|---:|---:|
-| TCP upload, 1 connection (MiB/s) | 4368 | 2117 | 37 | 42 |
-| TCP download, 1 connection (MiB/s) | 5934 | 2173 | 437 | 329 |
-| TCP upload, 8 connections (MiB/s) | 11879 | 5341 | 359 | 262 |
-| New connections per second | 8340 | 3671 | 96 | 122 |
-| Connect + first byte, p50 / p99 (µs) | 99 / 133 | 237 / 316 | 10395 / 15011 | 9797 / 15279 |
-| Round trip on an open connection, p50 (µs) | 18 | 44 | 149 | 226 |
-| UDP round trip, p50 (µs) | 14 | | 94 | 150 |
-| UDP flood: delivered (MiB/s), lost | 440, 26% | | 23, 80% | 9, 91% |
+| TCP upload, 1 connection (MiB/s) | 3296 | 1207 | 54 | 42 |
+| TCP download, 1 connection (MiB/s) | 2213 | 994 | 203 | 147 ¹ |
+| TCP upload, 8 connections (MiB/s) | 4982 | 2456 | 185 | 112 |
+| New connections per second | 3125 | 1401 | 41 ¹ | 46 |
+| Connect + first byte, p50 / p99 (µs) | 251 / 368 | 618 / 792 | 23125 / 34601 ¹ | 17419 / 22199 |
+| Round trip on an open connection, p50 (µs) | 42 | 96 | 349 | 531 |
+| UDP round trip, p50 (µs) | 44 | | 227 | 355 |
+| UDP flood: delivered (MiB/s), lost | 278, 0.4% | | 10, 77% | 4, 89% |
 
-zigproxy itself used 2.4 to 3.7 s of CPU per GiB and about 10 s per 1000
+¹ One of the three runs failed: in the connection test, a connection was
+closed before its first byte came back; in the download, connecting to
+zigproxy timed out after 30 s.
+
+zigproxy itself used 5.7 to 8.8 s of CPU per GiB and 18 to 24 s per 1000
 connections, about 190 KiB per held connection and 17 MiB when idle.
 
 What this shows:
@@ -202,16 +212,17 @@ What this shows:
 - On Linux, an intercepted program gets about what it would get by using a
   SOCKS5 proxy itself. The cost is the relay's extra copy through user
   space; the eBPF redirect adds little.
-- On Windows, packets of an intercepted connection pass through
-  WinDivert one at a time on one thread, which most likely explains why bulk
-  transfers run at a tenth to a hundredth of direct. Each new connection takes about
-  10 ms, most likely the lookup of which program owns it (not yet
-  measured on its own). A program that opens
-  many short connections feels this more than one that streams.
-- On Windows, zigproxy could hold only 300 to 500 connections at once in
-  this test: past that, the relay could not start the threads for a new
-  connection (`ConcurrencyUnavailable`) and refused it. One of the three
-  connection runs through SOCKS5 also failed partway.
+- On Windows, interception costs far more: bulk transfers run at a tenth
+  to a hundredth of direct, and each new connection takes about 20 ms.
+  Where that time goes is not measured yet; the per-packet path through
+  WinDivert and the lookup of which program owns a connection are the
+  first suspects.
+- On Windows, about 500 connections could be held open through the
+  `direct` rule and 340 through SOCKS5. At that point zigproxy logged
+  "too busy, dropping a connection": it could not start the work for a
+  new connection. Through SOCKS5 the benchmark's own proxy stopped first,
+  so the test machine, not only zigproxy, runs into this limit. Its cause
+  is not known yet.
 - UDP floods lose many datagrams through the relay on both systems; UDP
   round trips at a normal pace lost none.
 
