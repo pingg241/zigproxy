@@ -194,7 +194,7 @@ pub fn main(init: std.process.Init) !u8 {
                 \\  ],
                 \\  "relay": {{"tcp_port": {d}}}}}
             , .{ socks_port, client_name, probe_server.address().getPort(), client_name, if (rule == .direct) "direct" else "proxy", relay_port });
-            running = Running.start(io, gpa, &scope, json, probe_server.address()) catch |err| {
+            running = Running.start(io, &scope, json, probe_server.address()) catch |err| {
                 std.debug.print("zigproxy did not start intercepting: {t}\n", .{err});
                 return 1;
             };
@@ -360,7 +360,7 @@ fn cpuMsPerGibDelivered(s: Sample) ?f64 {
     return @as(f64, @floatFromInt(s.cpu_ns)) / std.time.ns_per_ms / (@as(f64, @floatFromInt(s.delivered_bytes)) / GiB);
 }
 fn heldCount(s: Sample) ?f64 {
-    return @floatFromInt(s.held);
+    return @as(f64, @floatFromInt(s.held));
 }
 fn kibPerHeld(s: Sample) ?f64 {
     if (s.held == 0 or s.rss_held == 0) return null;
@@ -598,7 +598,7 @@ const Running = struct {
     child: std.process.Child,
     draining: Io.Future(void),
 
-    fn start(io: Io, gpa: std.mem.Allocator, scope: *const Scope, json: []const u8, probe: net.IpAddress) !Running {
+    fn start(io: Io, scope: *const Scope, json: []const u8, probe: net.IpAddress) !Running {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = config_name, .data = json });
         var child = try std.process.spawn(io, .{
             .argv = &.{ options.program, "run", config_name, "--scope", scope.option() },
@@ -633,13 +633,8 @@ const Running = struct {
         var buf: [4096]u8 = undefined;
         var reader = file.reader(io, &buf);
         while (true) {
-            const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-                error.StreamTooLong => {
-                    _ = reader.interface.discardDelimiterInclusive('\n') catch return;
-                    continue;
-                },
-                else => return,
-            };
+            // (Its lines are short: a longer one ends the reading too.)
+            const line = reader.interface.takeDelimiterInclusive('\n') catch return;
             if (std.mem.startsWith(u8, line, "warning") or std.mem.startsWith(u8, line, "error"))
                 std.debug.print("  zigproxy: {s}", .{line});
         }
