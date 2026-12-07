@@ -33,9 +33,23 @@ shot() {
   fi
   sleep 1
   import -window root "$out/$look.png"
+  # The window's own area: drawn (many colours, not one blank fill) and in
+  # the right look (light or dark on average).
+  local area=(-crop 1240x820+0+0 +repage)
+  local colors mean
+  colors=$(convert "$out/$look.png" "${area[@]}" -format %k info:)
+  mean=$(convert "$out/$look.png" "${area[@]}" -colorspace Gray -format '%[fx:mean]' info:)
+  echo "$look: $colors colours, mean brightness $mean"
+  if [ "$colors" -lt 32 ]; then
+    echo "$look: the window looks blank" >&2
+    exit 1
+  fi
+  case $look in
+    light) awk -v m="$mean" 'BEGIN { exit !(m > 0.6) }' || { echo "light look is not light" >&2; exit 1; } ;;
+    dark) awk -v m="$mean" 'BEGIN { exit !(m < 0.4) }' || { echo "dark look is not dark" >&2; exit 1; } ;;
+  esac
   kill "$pid"
   wait "$pid" || true
-  echo "$look: window shown"
 }
 
 shot light ""

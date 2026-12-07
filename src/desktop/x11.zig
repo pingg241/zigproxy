@@ -915,8 +915,12 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
 
     w.surface = cairo_xlib_surface_create(dpy, w.win, XDefaultVisual(dpy, screen), @intCast(width), @intCast(height));
     defer if (w.surface) |s| cairo_surface_destroy(s);
+    // Without a window manager no ConfigureNotify follows the map, so the
+    // size asked for is the size until told otherwise.
+    w.width = @intCast(width);
+    w.height = @intCast(height);
     _ = XMapWindow(dpy, w.win);
-    _ = XFlush(dpy);
+    w.step();
 
     var fds = [_]libc.PollFd{.{ .fd = XConnectionNumber(dpy), .events = libc.POLLIN, .revents = 0 }};
     var next_tick = w.app.now() + 1000;
