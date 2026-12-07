@@ -12,7 +12,8 @@
 //!   probe     bytes the destination sends before closing (no count)
 //!   upload    bytes sent to a bulk server, split over `streams` connections
 //!   download  bytes received from a bulk server, split likewise
-//!   connect   connections, one after another, each one byte there and back
+//!   connect   connections, one after another, each one byte there and
+//!             back, then closed by the server
 //!   rr        one-byte round trips on a single connection
 //!   hold      connections held open at once; prints "held" once all are
 //!             through (or no more get through), then waits for stdin to
@@ -186,6 +187,8 @@ fn connect(io: Io, gpa: std.mem.Allocator, w: *Io.Writer, a: Args) Error!void {
         var b: [1]u8 = undefined;
         try s.recvExact(&b);
         sample.* = nowNs(io) - t0;
+        // The server closes first (see the benchmark's `Once`).
+        while (s.recv(&b)) |_| {}
     }
     const ns = nowNs(io) - start;
     try w.print("ns={d} ", .{ns});

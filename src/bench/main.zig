@@ -48,7 +48,7 @@ const scenarios = [_]Scenario{
     .{ .name = "zigproxy SOCKS5", .rule = .socks },
 };
 
-const Target = enum { bulk, echo, udp_echo, udp_sink };
+const Target = enum { bulk, echo, once, udp_echo, udp_sink };
 
 const Step = struct {
     workload: []const u8,
@@ -70,7 +70,7 @@ const steps = [_]Step{
     .{ .workload = "upload", .target = .bulk, .count = GiB, .quick = 256 * MiB },
     .{ .workload = "download", .target = .bulk, .count = GiB, .quick = 256 * MiB },
     .{ .workload = "upload", .target = .bulk, .count = GiB, .quick = 256 * MiB, .streams = 8 },
-    .{ .workload = "connect", .target = .echo, .count = 2000, .quick = 300 },
+    .{ .workload = "connect", .target = .once, .count = 2000, .quick = 300 },
     .{ .workload = "rr", .target = .echo, .count = 20000, .quick = 3000 },
     .{ .workload = "udp-rr", .target = .udp_echo, .count = 20000, .quick = 3000, .udp = true },
     .{ .workload = "udp-flood", .target = .udp_sink, .count = 200000, .quick = 40000, .udp = true },
@@ -159,6 +159,10 @@ pub fn main(init: std.process.Init) !u8 {
     var echo_server: mock.Echo.Running = undefined;
     try echo_server.start(io, &echo);
     defer echo_server.stop();
+    var once: Once = .{};
+    var once_server: Once.Running = undefined;
+    try once_server.start(io, &once);
+    defer once_server.stop();
     // Answers until zigproxy blocks it: then zigproxy is intercepting.
     var probe: mock.Echo = .{ .banner = "ok" };
     var probe_server: mock.Echo.Running = undefined;
@@ -210,6 +214,7 @@ pub fn main(init: std.process.Init) !u8 {
                 const s = measure(io, if (running) |*r| r else null, &scope, sc, step, quick, .{
                     .bulk = bulk_server.address(),
                     .echo = echo_server.address(),
+                    .once = once_server.address(),
                     .udp_echo = udp_echo_server.address(),
                     .udp_sink = sink.address(),
                     .socks_port = socks_port,
@@ -236,6 +241,7 @@ pub fn main(init: std.process.Init) !u8 {
 const Addresses = struct {
     bulk: net.IpAddress,
     echo: net.IpAddress,
+    once: net.IpAddress,
     udp_echo: net.IpAddress,
     udp_sink: net.IpAddress,
     socks_port: u16,
@@ -245,6 +251,7 @@ fn measure(io: Io, running: ?*Running, scope: *const Scope, sc: Scenario, step: 
     const dst = switch (step.target) {
         .bulk => at.bulk,
         .echo => at.echo,
+        .once => at.once,
         .udp_echo => at.udp_echo,
         .udp_sink => at.udp_sink,
     };
@@ -481,6 +488,21 @@ const Bulk = struct {
     fn readSome(io: Io, conn: net.Stream, buf: []u8) usize {
         var data: [1][]u8 = .{buf};
         return conn.read(io, &data) catch 0;
+    }
+};
+
+/// Echoes one byte and closes. The server closing first leaves the
+/// closed connection's wait (TIME_WAIT) on its side, not on a client port:
+/// thousands of connections in a row would otherwise run Windows out of
+/// ephemeral ports, which it holds for minutes.
+const Once = struct {
+    const Running = mock.Server(Once, handle);
+
+    fn handle(_: *Once, io: Io, conn: net.Stream) void {
+        var b: [1]u8 = undefined;
+        if (Bulk.readSome(io, conn, &b) != 1) return;
+        var w = conn.writer(io, &.{});
+        w.interface.writeAll(&b) catch {};
     }
 };
 
