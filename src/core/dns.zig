@@ -26,13 +26,21 @@ pub const Record = struct { ip: Ip, ttl: u32 };
 pub const ParseError = error{ NotAResponse, Malformed };
 
 /// A DNS response: the name that was asked for, and an iterator over the
-/// A and AAAA records that answer it.
+/// A and AAAA records that answer it: of class IN, for that name or for an
+/// alias a CNAME before them led to. Other records in the answer section
+/// (anything a server cared to add) are not the question's.
 pub const Response = struct {
     msg: []const u8,
     question: Name,
     /// Offset of the next unread answer record.
     pos: usize,
     remaining: u16,
+    /// The question's name and the aliases followed so far, by hash.
+    names: [max_names]u64 = undefined,
+    names_len: u8 = 1,
+
+    /// The question's name and up to seven aliases.
+    const max_names = 8;
 
     pub fn parse(msg: []const u8) ParseError!Response {
         if (msg.len < 12) return error.Malformed;
@@ -45,33 +53,57 @@ pub const Response = struct {
 
         var r: Response = .{ .msg = msg, .question = .{}, .pos = 12, .remaining = read16(msg, 6) };
         r.pos = try readName(msg, r.pos, &r.question);
+        r.names[0] = hashName(r.question.slice());
         r.pos += 4; // QTYPE, QCLASS
         for (1..qdcount) |_| r.pos = try skipName(msg, r.pos) + 4;
         if (r.pos > msg.len) return error.Malformed;
         return r;
     }
 
-    /// The next address record, skipping CNAMEs and anything else.
+    /// The next address record that answers the question, following
+    /// CNAMEs and skipping anything else.
     pub fn next(r: *Response) ParseError!?Record {
         while (r.remaining > 0) {
             r.remaining -= 1;
-            const at = try skipName(r.msg, r.pos);
+            var owner: Name = .{};
+            const at = try readName(r.msg, r.pos, &owner);
             if (at + 10 > r.msg.len) return error.Malformed;
             const rtype = read16(r.msg, at);
+            const class = read16(r.msg, at + 2);
             const ttl = std.mem.readInt(u32, r.msg[at + 4 ..][0..4], .big);
             const rdlen = read16(r.msg, at + 8);
             const data_at = at + 10;
             if (data_at + rdlen > r.msg.len) return error.Malformed;
             r.pos = data_at + rdlen;
+            if (class != class_in or !r.answers(owner.slice())) continue;
             const data = r.msg[data_at..r.pos];
             switch (rtype) {
-                1 => if (data.len == 4) return .{ .ip = pattern.ipFromV4(data[0..4].*), .ttl = ttl },
-                28 => if (data.len == 16) return .{ .ip = pattern.ipFromV6(data[0..16].*), .ttl = ttl },
+                type_a => if (data.len == 4) return .{ .ip = pattern.ipFromV4(data[0..4].*), .ttl = ttl },
+                type_aaaa => if (data.len == 16) return .{ .ip = pattern.ipFromV6(data[0..16].*), .ttl = ttl },
+                type_cname => if (r.names_len < max_names) {
+                    var alias: Name = .{};
+                    _ = try readName(r.msg, data_at, &alias);
+                    r.names[r.names_len] = hashName(alias.slice());
+                    r.names_len += 1;
+                },
                 else => {},
             }
         }
         return null;
     }
+
+    fn answers(r: *const Response, owner: []const u8) bool {
+        return std.mem.indexOfScalar(u64, r.names[0..r.names_len], hashName(owner)) != null;
+    }
+
+    fn hashName(name: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, name);
+    }
+
+    const class_in = 1;
+    const type_a = 1;
+    const type_cname = 5;
+    const type_aaaa = 28;
 };
 
 fn read16(msg: []const u8, at: usize) u16 {
@@ -457,4 +489,21 @@ test "only an answer to a query seen leaving is believed, and only once" {
     try testing.expect(!q.answers(io, other_server));
     try testing.expect(q.answers(io, answer));
     try testing.expect(!q.answers(io, answer)); // already answered
+}
+
+test "only records for the question or its aliases, of class IN, answer it" {
+    // a.test -> CNAME b.test -> A 192.0.2.1, among an A for d.test before
+    // it, a CHAOS-class A for a.test, and an A for c.test after it.
+    const msg = [_]u8{
+        0, 1, 0x81, 0x80, 0, 1, 0, 5, 0, 0, 0, 0, // 1 question, 5 answers
+        1, 'a', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1, // a.test A IN (offset 12)
+        1, 'd', 0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 4, // d.test A: not asked for
+        0xc0, 12, 0, 1, 0, 3, 0, 0, 0, 60, 0, 4, 198, 51, 100, 3, // a.test A, class CHAOS
+        0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, 'b', 0xc0, 14, // a.test CNAME b.test (b.test at 70)
+        0xc0, 70, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1, // b.test A: the answer
+        1, 'c', 0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 9, // c.test A: not asked for
+    };
+    var r = try Response.parse(&msg);
+    try testing.expectEqual(pattern.parseIp("192.0.2.1").?, (try r.next()).?.ip);
+    try testing.expectEqual(@as(?Record, null), try r.next());
 }
