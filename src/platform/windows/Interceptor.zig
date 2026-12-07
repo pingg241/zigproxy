@@ -60,6 +60,7 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     // From here on every outbound TCP packet waits for `run`. Only now,
     // with the filter keeping out what was not reflected, is the relay
     // opened in the firewall; it is closed again before the filter goes.
+    firewall.sweep(gpa, io);
     const rule = firewall.Rule.add(io, options.relay_port);
     const dns = lib.open("udp.SrcPort == 53", .network, 0, .{ .sniff = true, .recv_only = true }) catch |err| dns: {
         log.warn("not learning host names from DNS: {t}", .{err});
@@ -80,7 +81,7 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
 
 /// Stops interception; connections still open through the relay are cut.
 pub fn deinit(it: *Interceptor, io: Io) void {
-    if (it.firewall_rule) |*r| r.remove(io);
+    if (it.firewall_rule) |r| _ = r.remove(io);
     it.divert.close();
     if (it.dns) |d| d.close();
     it.reflector.nat.deinit(gpa);

@@ -1,5 +1,5 @@
-//! Who owns a connection: its process from the system's TCP table, and the
-//! process's executable.
+//! Who owns a connection or a listening port, from the system's TCP table,
+//! and a process's executable.
 
 const std = @import("std");
 const windows = std.os.windows;
@@ -29,6 +29,20 @@ pub const Table = struct {
             }
         }
         return null;
+    }
+
+    /// Whether `owner` listens on TCP `port`; null if the table cannot be read.
+    pub fn listening(t: *Table, owner: u32, port: u16) ?bool {
+        var read = false;
+        inline for (.{ .{ af_inet, Row4 }, .{ af_inet6, Row6 } }) |family| {
+            if (t.fetch(family[0])) |rows| {
+                read = true;
+                for (std.mem.bytesAsSlice(family[1], rows)) |r| {
+                    if (r.state == state_listen and r.pid == owner and r.local.portNumber() == port) return true;
+                }
+            }
+        }
+        return if (read) false else null;
     }
 
     /// The table's rows, or null if it cannot be read.
@@ -81,7 +95,11 @@ const Side4 = extern struct {
     port: [4]u8,
 
     fn is(s: Side4, e: Endpoint) bool {
-        return std.mem.eql(u8, &s.addr, e.addr[12..16]) and std.mem.readInt(u16, s.port[0..2], .big) == e.port;
+        return std.mem.eql(u8, &s.addr, e.addr[12..16]) and s.portNumber() == e.port;
+    }
+
+    fn portNumber(s: Side4) u16 {
+        return std.mem.readInt(u16, s.port[0..2], .big);
     }
 };
 
@@ -98,7 +116,11 @@ const Side6 = extern struct {
     port: [4]u8,
 
     fn is(s: Side6, e: Endpoint) bool {
-        return std.mem.eql(u8, &s.addr, &e.addr) and std.mem.readInt(u16, s.port[0..2], .big) == e.port;
+        return std.mem.eql(u8, &s.addr, &e.addr) and s.portNumber() == e.port;
+    }
+
+    fn portNumber(s: Side6) u16 {
+        return std.mem.readInt(u16, s.port[0..2], .big);
     }
 };
 
@@ -110,6 +132,7 @@ comptime {
 const af_inet = 2;
 const af_inet6 = 23;
 const tcp_table_owner_pid_all = 5;
+const state_listen = 2;
 const process_query_limited_information = 0x1000;
 
 extern "iphlpapi" fn GetExtendedTcpTable(table: ?*anyopaque, size: *u32, sorted: windows.BOOL, family: u32, class: c_int, reserved: u32) callconv(.winapi) u32;

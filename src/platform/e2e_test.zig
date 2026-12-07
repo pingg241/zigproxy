@@ -334,3 +334,83 @@ test "the firewall rule lasts only while interception runs" {
     try testing.expect(there);
     try testing.expect(!rule.exists(testing.io));
 }
+
+test "a killed run's firewall rule is swept at the next start, and no other rule" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest; // a Windows Firewall rule
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Two runs of the program itself, with relays of their own; one is
+    // killed, the other keeps running.
+    var killed: Run = try .start(io, tmp.dir, sparePort() + 1);
+    defer killed.child.kill(io);
+    var running: Run = try .start(io, tmp.dir, sparePort() + 2);
+    defer running.child.kill(io);
+    const left = try killed.rule(io);
+    const kept = try running.rule(io);
+    killed.child.kill(io);
+    try testing.expect(left.exists(io));
+    // A rule of the user's that only looks like ours.
+    const mine = "name=zigproxy-relay-mine";
+    try testing.expect(netsh(io, &.{ "add", "rule", mine, "dir=in", "action=allow", "protocol=TCP", "localport=1" }));
+    defer _ = netsh(io, &.{ "delete", "rule", mine });
+
+    var f: Fixture = undefined;
+    try f.start(rules_for_client); // sweeps on the way in
+    const swept = !left.exists(io);
+    const spared = kept.exists(io) and netsh(io, &.{ "show", "rule", mine });
+    f.stop();
+    try testing.expect(swept);
+    try testing.expect(spared);
+
+    // Once the other run is gone too, the next sweep takes its rule.
+    running.child.kill(io);
+    firewall.sweep(testing.allocator, io);
+    try testing.expect(!kept.exists(io));
+}
+
+const firewall = @import("windows/firewall.zig");
+
+/// The program, running from beside this test with a config of its own.
+const Run = struct {
+    child: std.process.Child,
+    port: u16,
+
+    fn start(io: Io, dir: Io.Dir, relay_port: u16) !Run {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "run-{d}.json", .{relay_port});
+        var json_buf: [96]u8 = undefined;
+        try dir.writeFile(io, .{ .sub_path = name, .data = try std.fmt.bufPrint(&json_buf,
+            \\{{"relay": {{"tcp_port": {d}, "udp_port": {d}}}}}
+        , .{ relay_port, relay_port + 100 }) });
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const self = exe_buf[0..try std.process.executablePath(io, &exe_buf)];
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exe = try std.fmt.bufPrint(&path_buf, "{s}\\zigproxy.exe", .{std.fs.path.dirname(self).?});
+        return .{
+            .child = try std.process.spawn(io, .{ .argv = &.{ exe, "run", name }, .cwd = .{ .dir = dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit }),
+            .port = relay_port,
+        };
+    }
+
+    /// Waits up to 10 s for the run's rule to be in place.
+    fn rule(r: *const Run, io: Io) !firewall.Rule {
+        for (0..50) |_| {
+            const rules = try firewall.list(testing.allocator, io);
+            defer testing.allocator.free(rules);
+            for (rules) |x| if (x.port == r.port) return x;
+            try io.sleep(.fromMilliseconds(200), .awake);
+        }
+        return error.NoFirewallRule;
+    }
+};
+
+fn netsh(io: Io, args: []const []const u8) bool {
+    var argv: [10][]const u8 = undefined;
+    argv[0..3].* = .{ "netsh.exe", "advfirewall", "firewall" };
+    @memcpy(argv[3..][0..args.len], args);
+    var child = std.process.spawn(io, .{ .argv = argv[0 .. args.len + 3], .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return false;
+    const term = child.wait(io) catch return false;
+    return term == .exited and term.exited == 0;
+}

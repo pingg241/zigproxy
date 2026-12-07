@@ -79,9 +79,13 @@ while interception runs, a rule allows TCP to the relay port for this
 executable only. It is added only once the packet filter is in place and
 removed before the filter goes, so it opens nothing the filter does not
 close; the relay also turns away any peer it has no record of. It is
-removed when interception stops; one left by a crash allows nothing while
-the program is not running and is replaced at the next start. If it cannot be added, interception goes on and a warning
-says why remote connections may time out.
+removed when interception stops. A run that is killed cannot remove it, so
+each rule is named for its process and port (`zigproxy-relay-<pid>-<port>`),
+and every start removes those whose process no longer listens on that port.
+Running instances' rules, and any rule not named exactly that way, are left
+alone; whatever cannot be removed is logged with the `netsh` command that
+removes it. If the rule cannot be added, interception goes on and a
+warning says why remote connections may time out.
 
 Each new connection's owner is looked up once, at its SYN. This program's
 own connections, the kernel's, and (with a process scope) those of

@@ -109,6 +109,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .linux },
         .{ .name = "nat", .root = "src/platform/windows/Nat.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "reflector", .root = "src/platform/windows/Reflector.zig", .imports = &.{.{ .name = "core", .module = core }} },
+        .{ .name = "firewall", .root = "src/platform/windows/firewall.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
         .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{
@@ -140,6 +141,8 @@ pub fn build(b: *std.Build) void {
             const files = b.addWriteFiles();
             const copy = files.addCopyFile(t.getEmittedBin(), b.fmt("{s}.exe", .{s.name}));
             for (windivert_files) |name| _ = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ windivert.?, name }) }, name);
+            // The program itself, for tests that run (and kill) it.
+            _ = files.addCopyFile(exe.getEmittedBin(), "zigproxy.exe");
             const cmd = std.Build.Step.Run.create(b, b.fmt("run {s}", .{s.name}));
             cmd.addFileArg(copy);
             break :run &cmd.step;
