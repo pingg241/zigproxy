@@ -51,8 +51,6 @@ self_pid: u32,
 buffers: *[3][WinDivert.mtu_max]u8,
 /// Set when packets can no longer be moved.
 failed: Io.Event = .unset,
-/// Lets reflected connections past Windows Firewall, if it could be added.
-firewall_rule: ?firewall.Rule,
 
 pub const InitError = WinDivert.LoadError || WinDivert.OpenError || std.mem.Allocator.Error;
 pub const RunError = error{InterceptionFailed} || Io.Cancelable;
@@ -64,16 +62,13 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     var nat: Nat = try .init(gpa, .{});
     errdefer nat.deinit(gpa);
 
+    // Before the filter: until `run` moves packets, everything it takes waits.
+    firewall.sweep(gpa, io);
     // Outbound TCP and UDP, and TCP arriving for the relay. Packets this
     // program injects are never diverted again.
     var filter_buf: [128]u8 = undefined;
     const filter = std.fmt.bufPrintSentinel(&filter_buf, "not impostor and ((tcp and (outbound or tcp.DstPort == {d})) or (udp and outbound))", .{options.relay_port}, 0) catch unreachable;
     const divert = try lib.open(filter, .network, 0, .{});
-    // From here on every outbound TCP packet waits for `run`. Only now,
-    // with the filter keeping out what was not reflected, is the relay
-    // opened in the firewall; it is closed again before the filter goes.
-    firewall.sweep(gpa, io);
-    const rule = firewall.Rule.add(io, options.relay_port);
     const dns = lib.open("udp.SrcPort == 53", .network, 0, .{ .sniff = true, .recv_only = true }) catch |err| dns: {
         log.warn("not learning host names from DNS: {t}", .{err});
         break :dns null;
@@ -87,13 +82,11 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
         .scope = options.scope,
         .self_pid = std.os.windows.GetCurrentProcessId(),
         .buffers = buffers,
-        .firewall_rule = rule,
     };
 }
 
 /// Stops interception; connections still open through the relay are cut.
-pub fn deinit(it: *Interceptor, io: Io) void {
-    if (it.firewall_rule) |r| _ = r.remove(io);
+pub fn deinit(it: *Interceptor, _: Io) void {
     it.divert.close();
     if (it.dns) |d| d.close();
     it.reflector.nat.deinit(gpa);
@@ -125,8 +118,22 @@ pub fn run(it: *Interceptor, io: Io, e: *engine.Engine, datagrams: *UdpRelay) Ru
     };
     if (it.dns) |d| loops.concurrent(io, sniffLoop, .{ d, &it.buffers[1], e }) catch
         log.warn("not learning host names: no concurrency", .{});
+    // Only with packets moving, and the filter keeping out what was not
+    // reflected, is the relay opened in the firewall; it is closed again
+    // before they stop. Neither is cut short by cancelation, so a rule is
+    // never added and then forgotten.
+    const rule = shielded(io, firewall.Rule.add, .{ io, it.reflector.relay_port });
+    defer if (rule) |r| {
+        _ = shielded(io, firewall.Rule.remove, .{ r, io });
+    };
     try it.failed.wait(io);
     return error.InterceptionFailed;
+}
+
+fn shielded(io: Io, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
+    const was = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(was);
+    return @call(.auto, f, args);
 }
 
 fn divertLoop(it: *Interceptor, io: Io, datagrams: *UdpRelay) void {

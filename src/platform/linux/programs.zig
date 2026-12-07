@@ -303,7 +303,10 @@ pub const sendmsg4 = A.assemble(&(prologue ++ udp_only ++ udp4 ++ epilogue));
 pub const sendmsg6 = A.assemble(&(prologue ++ udp_only ++ udp6 ++ epilogue));
 
 /// From `.udp`, with the IPv4 destination in r7: never broadcast,
-/// multicast or DHCP; loopback only when asked, and never the relay.
+/// multicast or DHCP; loopback only when asked. Never straight to the
+/// relay's UDP port, which is refused: a datagram there is carried as
+/// whichever flow the address it is sent to stands for, so one process
+/// could send as another's flow, around its own rules.
 const udp_checks = [_]A.Op{
     i(.alu(32, .mov, .r2, .r7)),
     i(.alu(32, .alu_and, .r2, 0xff)),
@@ -311,9 +314,9 @@ const udp_checks = [_]A.Op{
     jump(.jeq, .r8, std.mem.nativeToBig(u16, 67), .allow),
     jump(.jeq, .r8, std.mem.nativeToBig(u16, 68), .allow),
     jump(.jne, .r2, 127, .udp_keep),
-} ++ check_loopback ++ [_]A.Op{
     A.value(.r2, .udp_port),
-    jump(.jeq, .r8, .r2, .allow),
+    jump(.jeq, .r8, .r2, .refuse),
+} ++ check_loopback ++ [_]A.Op{
     label(.udp_keep),
     // The Flow: ::ffff:r7, port r8 (and zero padding), pid r9, the
     // socket's cookie.

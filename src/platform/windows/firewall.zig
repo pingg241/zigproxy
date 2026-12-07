@@ -46,7 +46,7 @@ pub const Rule = struct {
         io.random(&nonce);
         const r: Rule = .{ .pid = std.os.windows.GetCurrentProcessId(), .port = relay_port, .nonce = @bitCast(nonce) };
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch 0];
+        const exe = ownExe(io, &exe_buf);
         var script: Script = .{};
         script.print("New-NetFirewallRule -Name {f} -DisplayName 'zigproxy relay on port {d}' -Group '" ++ group ++ "' " ++
             "-Description 'Lets connections that zigproxy reflects reach its relay; removed when zigproxy stops.' " ++
@@ -102,12 +102,12 @@ pub const Rule = struct {
 };
 
 /// A rule in our group, and whether it is in every way what `Rule.add`
-/// makes for this executable.
+/// makes for the executable asked about.
 pub const Found = struct { rule: Rule, ours: bool };
 
 /// Every rule in our group with an id like ours: running instances' and
-/// leftovers alike.
-pub fn list(gpa: Allocator, io: Io) ![]Found {
+/// leftovers alike; ours if made by `exe`.
+pub fn list(gpa: Allocator, io: Io, exe: []const u8) ![]Found {
     var script: Script = .{};
     // A group with no rules is "not found"; any other error fails.
     script.print(
@@ -120,9 +120,12 @@ pub fn list(gpa: Allocator, io: Io) ![]Found {
     , .{group});
     const out = try script.output(gpa, io);
     defer gpa.free(out);
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch 0];
     return parseListing(gpa, out, exe);
+}
+
+/// This program's path; "" if unknown, which matches no rule.
+fn ownExe(io: Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    return buf[0 .. std.process.executablePath(io, buf) catch 0];
 }
 
 /// One `id|direction|action|profile|protocol|local port|local address|
@@ -151,7 +154,8 @@ fn parseListing(gpa: Allocator, listing: []const u8, exe: []const u8) Allocator.
 /// process no longer listens on their port, and that are exactly ours.
 /// Whatever stays is logged with how to finish the job by hand.
 pub fn sweep(gpa: Allocator, io: Io) void {
-    const found = list(gpa, io) catch |err| {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const found = list(gpa, io, ownExe(io, &exe_buf)) catch |err| {
         log.warn("could not list Windows Firewall rules ({t}), so any left by a run that was killed stay; " ++
             "they are in the group '" ++ group ++ "', and one whose process is gone can be removed with: Remove-NetFirewallRule -Name <its name>", .{err});
         return;

@@ -76,11 +76,12 @@ the relay port that this program did not inject. Windows Firewall would
 still drop those arrivals on any interface but loopback whenever it cannot
 ask the user (a service, or a Public network such as a VPN adapter). So
 while interception runs, a rule allows TCP to the relay port for this
-executable only. It is added only once the packet filter is in place and
-removed before the filter goes, so it opens nothing the filter does not
-close; the relay also turns away any peer it has no record of. It is
-removed when interception stops. A run that is killed cannot remove it, so
-every start sweeps the leftovers. The rules are managed with PowerShell's
+executable only. It is added only once packets are moving through the
+filter, and removed before they stop, so it opens nothing the filter does
+not close; the relay also turns away any peer it has no record of. Neither
+step holds up traffic: PowerShell takes seconds, and every packet the
+filter takes waits while no one moves it. A run that is killed cannot
+remove its rule, so every start sweeps the leftovers, before the filter. The rules are managed with PowerShell's
 NetSecurity cmdlets rather than `netsh`: their output reads the same in
 every language, and a rule has an id that Windows keeps unique (`netsh`
 names are display names, which any number of rules may share, and a
@@ -194,7 +195,11 @@ flow with a few next places tried, and filed in an LRU map. `connect` and
 which learns the address from IP_PKTINFO and so the flow, and answers from
 the same address; `recvmsg` and `getpeername` show the application the
 real destination. DHCP, multicast, broadcast and the relay's own sockets
-are left alone. One gap: native IPv6 UDP cannot be sent to an IPv4
+are left alone. Intercepted programs cannot send to the interceptor's UDP
+port themselves (refused): the socket learns the flow only from the
+address a datagram came to, so that would let one program send as
+another's flow. Processes outside the scope are not held to rules at all,
+so this is not isolation from them. One gap: native IPv6 UDP cannot be sent to an IPv4
 address and IPv6 loopback has only one, so it is refused (EPERM) for
 intercepted programs, except multicast and, while loopback is not
 intercepted, `::1`. Applications that try IPv6 first then use IPv4; one

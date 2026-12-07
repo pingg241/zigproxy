@@ -363,6 +363,23 @@ test "a blocked application's datagrams go nowhere" {
     try testing.expectEqual(0, echo.received.load(.monotonic));
 }
 
+test "an application cannot send to a flow's address itself" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // flows have addresses on Linux only
+    var f: Fixture = undefined;
+    try f.start(rules_for_client);
+    defer f.stop();
+    // Any address there would be carried as the flow it stands for.
+    const flow: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 1, 0, 0 }, .port = f.interceptor.udp.?.address.getPort() } };
+    for ([_]bool{ true, false }) |loopback| {
+        try f.interceptor.setLoopback(loopback);
+        var bufs: [2][64]u8 = undefined;
+        const argv = [_][]const u8{ client_path, "udp", f.scope.arg(), ip(&bufs[0], flow), port(&bufs[1], flow), "x" };
+        // (The refusal is the error it reports; its trace is noise.)
+        var child = try std.process.spawn(f.io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 3 }, try child.wait(f.io)); // the send refused
+    }
+}
+
 test "an intercepted datagram goes through a SOCKS5 UDP association" {
     const io = testing.io;
     var echo: mock.UdpEcho = .{ .banner = "near:" };
@@ -422,14 +439,11 @@ test "the firewall rule lasts only while interception runs" {
     if (builtin.os.tag != .windows) return error.SkipZigTest; // a Windows Firewall rule
     var f: Fixture = undefined;
     try f.start(rules_for_client);
-    const rule = f.interceptor.firewall_rule orelse {
-        f.stop();
-        return error.NoFirewallRule;
-    };
-    const there = rule.exists(f.io);
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const self = exe_buf[0..try std.process.executablePath(f.io, &exe_buf)];
+    const rule = awaitRule(f.io, self, f.listener.port());
     f.stop();
-    try testing.expect(there);
-    try testing.expect(!rule.exists(testing.io));
+    try testing.expect(!(try rule).exists(testing.io));
 }
 
 test "a killed run's firewall rule is swept when the program next starts, and no other rule" {
@@ -517,17 +531,24 @@ const Run = struct {
         return std.fmt.bufPrint(buf, "{s}\\zigproxy.exe", .{std.fs.path.dirname(self).?});
     }
 
-    /// Waits up to 10 s for the run's rule to be in place.
     fn rule(r: *const Run, io: Io) !firewall.Rule {
-        for (0..50) |_| {
-            const found = try firewall.list(testing.allocator, io);
-            defer testing.allocator.free(found);
-            for (found) |f| if (f.ours and f.rule.port == r.port) return f.rule;
-            try io.sleep(.fromMilliseconds(200), .awake);
-        }
-        return error.NoFirewallRule;
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        return awaitRule(io, try exe(io, &exe_buf), r.port);
     }
 };
+
+/// Waits up to 30 s for `program`'s rule for `relay_port`: rules are listed and
+/// added through PowerShell, which is slow to start.
+fn awaitRule(io: Io, program: []const u8, relay_port: u16) !firewall.Rule {
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 30_000;
+    while (Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        const found = try firewall.list(testing.allocator, io, program);
+        defer testing.allocator.free(found);
+        for (found) |f| if (f.ours and f.rule.port == relay_port) return f.rule;
+        try io.sleep(.fromMilliseconds(200), .awake);
+    }
+    return error.NoFirewallRule;
+}
 
 fn netsh(io: Io, args: anytype) bool {
     const argv: [3 + args.len][]const u8 = .{ "netsh.exe", "advfirewall", "firewall" } ++ args;
