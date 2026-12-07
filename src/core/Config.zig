@@ -20,7 +20,9 @@ relay: Relay,
 /// What happens to UDP that a rule sends to a proxy unable to carry it.
 udp_fallback: UdpFallback,
 
-pub const UdpFallback = enum { direct, block };
+/// `block` by default: a rule asked for a proxy, so the flow is not sent
+/// around it unless the configuration says so (`direct`, as ProxyBridge).
+pub const UdpFallback = enum { block, direct };
 
 pub const Endpoint = struct {
     kind: Kind,
@@ -127,7 +129,7 @@ const Spec = struct {
     proxies: []const ProxySpec = &.{},
     rules: []const RuleSpec = &.{},
     relay: Relay = .{},
-    udp_fallback: UdpFallback = .direct,
+    udp_fallback: UdpFallback = .block,
 
     const ProxySpec = struct {
         id: u32,
@@ -301,21 +303,40 @@ test "parse and decide" {
     try testing.expectEqual(@as(u32, 3), c.decide(flow("/bin/curl", .tcp, "www.example.com")).verdict.proxy.id);
     try testing.expectEqual(@as(u32, 2), c.decide(flow("/bin/curl", .tcp, null)).verdict.proxy.id);
     try testing.expectEqual(@as(u32, 1), c.decide(flow("/bin/firefox", .udp, null)).verdict.proxy.id);
-    // An HTTP proxy cannot carry UDP: the fallback applies, and the rule still decided.
-    try testing.expectEqual(Decision{ .verdict = .direct, .rule = 3, .fallback = true }, c.decide(flow("/bin/dig", .udp, null)));
+    // An HTTP proxy cannot carry UDP: the fallback (block when not set)
+    // applies, and the rule still decided.
+    try testing.expectEqual(Decision{ .verdict = .block, .rule = 3, .fallback = true }, c.decide(flow("/bin/dig", .udp, null)));
     try testing.expectEqual(Decision{ .verdict = .direct }, c.decide(flow("/bin/other", .tcp, null)));
 }
 
-test "UDP a proxy cannot carry can be blocked instead" {
-    var diag: Diagnostic = .{};
-    var c = try parse(testing.allocator,
-        \\{"udp_fallback": "block",
-        \\ "proxies": [{ "id": 5, "type": "http", "host": "h", "port": 1 }],
-        \\ "rules": [{ "action": "proxy" }]}
-    , &diag);
-    defer c.deinit();
-    try testing.expectEqual(Decision{ .verdict = .block, .rule = 0, .fallback = true }, c.decide(flow("x", .udp, null)));
-    try testing.expectEqual(@as(u32, 5), c.decide(flow("x", .tcp, null)).verdict.proxy.id);
+test "udp_fallback applies only to UDP a proxy cannot carry" {
+    const json =
+        \\{{"udp_fallback": "{s}",
+        \\ "proxies": [{{ "id": 5, "type": "http", "host": "h", "port": 1 }},
+        \\             {{ "id": 6, "type": "socks5", "host": "h", "port": 1 }}],
+        \\ "rules": [{{ "ports": ["53"], "action": "proxy", "proxy": 6 }},
+        \\           {{ "ports": ["54"], "action": "direct" }},
+        \\           {{ "action": "proxy" }}]}}
+    ;
+    for ([_]UdpFallback{ .block, .direct }) |mode| {
+        var buf: [512]u8 = undefined;
+        var diag: Diagnostic = .{};
+        var c = try parse(testing.allocator, try std.fmt.bufPrint(&buf, json, .{@tagName(mode)}), &diag);
+        defer c.deinit();
+        var f = flow("x", .udp, null);
+        const fallback: Verdict = switch (mode) {
+            .block => .block,
+            .direct => .direct,
+        };
+        try testing.expectEqual(Decision{ .verdict = fallback, .rule = 2, .fallback = true }, c.decide(f));
+        f.port = 54; // an explicit rule is not a fallback
+        try testing.expectEqual(Decision{ .verdict = .direct, .rule = 1 }, c.decide(f));
+        f.port = 53; // SOCKS5 carries UDP
+        try testing.expectEqual(Decision{ .verdict = .{ .proxy = &c.proxies[1] }, .rule = 0 }, c.decide(f));
+        f.transport = .tcp;
+        f.port = 80; // TCP is never a fallback
+        try testing.expectEqual(Decision{ .verdict = .{ .proxy = &c.proxies[0] }, .rule = 2 }, c.decide(f));
+    }
 }
 
 test "invalid configurations explain themselves" {

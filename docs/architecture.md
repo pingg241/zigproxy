@@ -25,7 +25,7 @@ portable userspace code shared by all platforms.
 | Platform | Redirect | Origin lookup |
 |---|---|---|
 | Linux | cgroup `connect4/6` eBPF rewrites the destination to the relay; programs are assembled in Zig at compile time (no clang, libbpf or BTF) | eBPF map keyed by the app socket's local address and port, which is exactly the relay's peer; pid from the program, exe from `/proc` |
-| Windows | WinDivert packet reflection, loaded at run time with `std.DynLib` | NAT table keyed by (family, original destination address, app source port), which is the relay's peer after reflection; pid from the TCP table |
+| Windows | WinDivert packet reflection, loaded at run time with `std.DynLib` | NAT table keyed by a relay-side port allocated per connection, unique by construction; pid from the TCP table |
 | macOS (compile-checked only) | pf `rdr` | `DIOCNATLOOK`, pid via libproc |
 
 ## Modules
@@ -49,11 +49,18 @@ the ones to its left.
 
 ## Windows NAT entries
 
-An entry is made when the app's SYN is reflected and lives until both
-sides have closed, plus a TIME_WAIT hold so late packets still translate.
-If a new SYN arrives for a key that is still live with a different
-original destination, the new connection is passed through untouched and
-logged, rather than overwriting an entry another connection depends on.
+Reflection works like a real NAT rather than reusing the app's source port.
+When an app's SYN is intercepted, the connection (its full 4-tuple) is
+given a relay-side port from a pool, and the packet reaches the relay from
+that port. The relay's peer port then identifies exactly one connection, so
+two apps that share a source port (different local addresses, IPv4 and
+IPv6) cannot be confused. A second table maps the app's 4-tuple to its
+port for the packets that follow.
+
+An entry lives until both sides have closed, plus a TIME_WAIT hold so late
+packets still translate, and is then returned to the pool. If the pool is
+exhausted the app's connection is reset and the reason logged; it is never
+passed through untranslated, which would bypass the rules.
 
 ## Host names
 
@@ -67,9 +74,11 @@ name only when there is one.
 ## UDP
 
 Only a single SOCKS5 proxy can carry UDP. When a rule sends UDP to a proxy
-that cannot (HTTP, or a chain), `udp_fallback` decides: `direct` (the
-default, as ProxyBridge does) or `block`. Either way the fallback is logged
-with the rule that caused it.
+that cannot (HTTP, or a chain), `udp_fallback` decides: `block` (the
+default: a rule asked for a proxy, so nothing goes around it unasked) or
+`direct` (ProxyBridge's behavior). Either way the fallback is logged with
+the rule that caused it. Explicit direct and block rules, and proxies that
+can carry UDP, are never a fallback.
 
 ## Timeouts
 
