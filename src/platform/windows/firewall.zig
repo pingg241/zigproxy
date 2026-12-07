@@ -361,3 +361,22 @@ test "a script is handed over as UTF-16LE in base64, any error stopping it" {
     long.print("{s}", .{&too_much});
     try std.testing.expectEqual(null, long.encode(&out));
 }
+
+test "a script succeeds only by its own word: a handled miss is success, an error is not" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const missing = "Get-NetFirewallRule -Name 'zigproxy-relay-0-0-0' -ErrorAction SilentlyContinue -ErrorVariable gone";
+
+    // Handled: `$?` is false after the miss, but the script says it is done.
+    var handled: Script = .{};
+    handled.print("{s}\nif (-not ($gone -and $gone[0].CategoryInfo.Category -eq 'ObjectNotFound')) {{ exit 2 }}\n'fine'\nexit 0", .{missing});
+    const out = try handled.output(gpa, io);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("fine", std.mem.trim(u8, out, " \r\n"));
+
+    // Not handled: the error stops the script, which fails.
+    var failing: Script = .{};
+    failing.print("Get-NetFirewallRule -Name 'zigproxy-relay-0-0-0'\n'not reached'\nexit 0", .{});
+    try std.testing.expectError(error.PowerShellFailed, failing.output(gpa, io));
+}

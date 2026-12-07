@@ -15,7 +15,7 @@ relay and rule engine, and a small redirect per platform. See
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Redirect | cgroup v2 eBPF | WinDivert, loaded from the program's own directory | pf anchor `com.apple/zigproxy` (`route-to`, then `rdr`) |
-| Status | tested in CI and by hand | tested in CI | **compiles only; never run on a Mac** |
+| Status | tested in CI and by hand | x64 tested in CI; ARM64 compiles only | **compiles only; never run on a Mac** |
 | Runs as | root | administrator | root |
 | `--scope` | a cgroup v2 directory (default: the whole hierarchy) | a process name or path pattern, as in rules (default: every process) | a user name or number (default: every user but the relay's own) |
 | TCP | IPv4 and IPv6 | IPv4 and IPv6; IPv6 refused if the relay cannot listen on it | IPv4 and IPv6; IPv6 refused if the relay cannot listen on it |
@@ -27,9 +27,10 @@ relay and rule engine, and a small redirect per platform. See
 | Changes to the system | none that outlive the process | an inbound firewall rule for the relay port while running | rules in the anchor, and a claim file in /var/run |
 | After a forced kill | interception ends with the process | interception ends with the process; the firewall rule is swept at the next start | the rules keep redirecting until the next start clears them |
 
-Nothing intercepted is let around a rule that asked for a proxy. If
-interception fails while running, the program stops rather than look as if
-it were still routing traffic.
+Nothing intercepted is let around a rule that asked for a proxy, unless
+`"udp_fallback": "direct"` asks for UDP to go direct where the proxy cannot
+carry it. If interception fails while running, the program stops rather
+than look as if it were still routing traffic.
 
 ## Usage
 
@@ -116,8 +117,10 @@ dropped until some close.
 
 Name rules and `send_domain` rely on seeing the DNS answer the application
 got. An answer counts only if it matches a query seen leaving the host
-(same id, question, server and port), so a forged datagram from port 53
-teaches nothing. Encrypted DNS (DoH, DoT) is not seen: those names stay
+(same id, question, server and port), so a datagram from port 53 that
+answers nothing asked teaches nothing. That pairing is not authentication:
+whoever can see the query (the resolver, or anyone on the path) can still
+answer it. Encrypted DNS (DoH, DoT) is not seen: those names stay
 unknown and only address rules apply. A program that must not escape a name
 rule should also have a rule for everything else, such as `block`. An
 address that answers for two names at once (a CDN) has no name until all
