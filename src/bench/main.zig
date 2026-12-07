@@ -228,8 +228,10 @@ pub fn main(init: std.process.Init) !u8 {
             if (round == 0) {
                 for (steps) |step| {
                     if (step.once or skip(sc, step)) continue;
-                    if (measure(io, if (running) |*r| r else null, &scope, sc, step, true, at, &sink)) |_| {} else |err|
+                    _ = measure(io, if (running) |*r| r else null, &scope, sc, step, true, at, &sink) catch |err| {
                         std.debug.print("  warm-up {s} x{d}: failed: {t}\n", .{ step.workload, step.streams, err });
+                        continue;
+                    };
                 }
             }
 
