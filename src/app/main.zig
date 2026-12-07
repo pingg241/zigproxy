@@ -27,7 +27,8 @@ const usage =
     \\           SIGHUP reloads the configuration
     \\  check    validate a configuration and summarize it
     \\  --scope  only intercept these processes (Linux: a cgroup v2 directory;
-    \\           Windows: a process name or path pattern, as in rules)
+    \\           Windows: a process name or path pattern, as in rules;
+    \\           macOS: a user name or number)
     \\
 ;
 

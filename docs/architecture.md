@@ -26,7 +26,7 @@ portable userspace code shared by all platforms.
 |---|---|---|
 | Linux | cgroup `connect4/6` eBPF rewrites the destination to the relay; programs are assembled in Zig at compile time (no clang, libbpf or BTF) | eBPF map keyed by the app socket's local address and port, which is exactly the relay's peer; pid from the program, exe from `/proc` |
 | Windows | WinDivert packet reflection; the DLL is loaded at run time from the program's own directory only | NAT table keyed by a relay-side port allocated per connection, unique by construction; pid from the TCP table |
-| macOS (compile-checked only) | pf `rdr` | `DIOCNATLOOK`, pid via libproc |
+| macOS (compile-checked only) | pf: `route-to` lo0, then `rdr` to the relay, in an anchor of its own | `DIOCNATLOOK`; pid by walking sockets with libproc |
 
 ## Modules
 
@@ -104,6 +104,28 @@ logged: passing it would bypass the rules, and reflecting it could loop
 the relay into itself. If WinDivert fails while running, the program
 stops with an error rather than carry on without interception.
 
+## macOS
+
+pf's rules go in the anchor `com.apple/zigproxy`, which the system's own
+ruleset evaluates, so the user's ruleset is never edited. Outgoing TCP is
+sent round through lo0 (`route-to`), where `rdr` points it at the relay;
+the relay asks pf where it was going (`DIOCNATLOOK`) and walks processes'
+sockets (libproc) for the one with that pair of ends. pf is enabled by
+reference (`pfctl -E`) and released with its token, so a pf the user had
+on stays on, and one they had off goes off again.
+
+pf tells sockets apart by user, not process, which sets the limits:
+
+- The relay's own connections are told apart by its user, so that user's
+  connections are never intercepted (run as root: root's are not). The
+  scope is a user name or number, and cannot be the relay's own user.
+- Loopback destinations are not intercepted: `rdr` cannot tell the relay's
+  connection to a local proxy from an application's, so it would loop.
+- UDP is not intercepted, and host names are not learned (no DNS
+  sniffer yet), so name rules do not match there.
+
+Without an IPv6 relay, IPv6 TCP is refused rather than let around it.
+
 ## Host names
 
 Names come from DNS answers observed on their way to applications, and
@@ -177,7 +199,7 @@ address and IPv6 loopback has only one, so it is refused (EPERM) for
 intercepted programs, except multicast and, while loopback is not
 intercepted, `::1`. Applications that try IPv6 first then use IPv4; one
 that only speaks IPv6 cannot send UDP. Nothing goes around a proxy unasked.
-macOS carries TCP only.
+macOS does not intercept UDP (see macOS).
 
 ## Timeouts
 

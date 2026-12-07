@@ -32,6 +32,7 @@ pub const Options = struct {
 pub const Interceptor = switch (builtin.os.tag) {
     .linux => @import("linux/Interceptor.zig"),
     .windows => @import("windows/Interceptor.zig"),
+    .macos => @import("macos/Interceptor.zig"),
     else => Unsupported,
 };
 

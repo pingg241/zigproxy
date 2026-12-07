@@ -111,7 +111,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "reflector", .root = "src/platform/windows/Reflector.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "firewall", .root = "src/platform/windows/firewall.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "datagrams", .root = "src/platform/windows/udp.zig", .imports = &.{.{ .name = "core", .module = core }} },
+        .{ .name = "pf", .root = "src/platform/macos/pf.zig", .imports = &.{} },
+        .{ .name = "procs", .root = "src/platform/macos/procs.zig", .imports = &.{} },
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
+        .{ .name = "macos", .root = "src/platform/root.zig", .imports = platform_imports, .os = .macos },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
         .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{
             .{ .name = "core", .module = core },
