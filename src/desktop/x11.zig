@@ -395,6 +395,9 @@ const Win = struct {
     atoms: struct { delete: Atom = 0, protocols: Atom = 0, clipboard: Atom = 0, utf8: Atom = 0, paste: Atom = 0, net_name: Atom = 0, variant: Atom = 0 } = .{},
     variant_dark: ?bool = null,
     closing: bool = false,
+    /// Set by ZIGPROXY_APP_DUMP: after each paint, every text drawn and its
+    /// place go to this file, so a test can find a button by its label.
+    dump: ?[]const u8 = null,
     launcher: Launcher,
 
     fn setScale(w: *Win, dpi: f32) void {
@@ -485,6 +488,20 @@ const Win = struct {
         cairo_paint(cr);
         cairo_surface_flush(s);
         _ = XFlush(w.dpy);
+        w.writeDump();
+    }
+
+    fn writeDump(w: *Win) void {
+        const path = w.dump orelse return;
+        var out: Io.Writer.Allocating = .init(w.gpa);
+        defer out.deinit();
+        for (w.u.cmds.items) |cmd| switch (cmd) {
+            .text => |t| out.writer.print("{d}\t{d}\t{d}\t{d}\t{s}\n", .{ t.r.x, t.r.y, t.r.w, t.r.h, t.text }) catch return,
+            else => {},
+        };
+        const text = out.toOwnedSlice() catch return;
+        defer w.gpa.free(text);
+        Io.Dir.cwd().writeFile(w.io, .{ .sub_path = path, .data = text }) catch {};
     }
 
     fn draw(w: *Win, cr: *Cairo) void {
@@ -842,6 +859,7 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
         .gpa = gpa,
         .io = io,
         .dpy = dpy,
+        .dump = env("ZIGPROXY_APP_DUMP"),
         .launcher = .{
             .gpa = gpa,
             .io = io,

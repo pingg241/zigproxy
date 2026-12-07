@@ -134,6 +134,8 @@ pub const TextBuf = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
     caret: usize = 0,
+    /// Ctrl+A: the whole text is selected, so the next edit replaces it.
+    all: bool = false,
 
     pub fn init(s: []const u8) TextBuf {
         var t: TextBuf = .{};
@@ -150,6 +152,7 @@ pub const TextBuf = struct {
         @memcpy(t.buf[0..n], s[0..n]);
         t.len = n;
         t.caret = n;
+        t.all = false;
     }
     fn insert(t: *TextBuf, s: []const u8) void {
         var n = @min(s.len, t.buf.len - t.len);
@@ -181,22 +184,38 @@ pub const TextBuf = struct {
     /// Applies keys and typed text; returns whether the text changed.
     pub fn edit(t: *TextBuf, in: *const Input) bool {
         var changed = false;
-        for (in.keys[0..in.key_count]) |k| switch (k) {
-            .backspace => if (t.caret > 0) {
-                t.remove(t.prev(t.caret), t.caret);
-                changed = true;
-            },
-            .delete => if (t.caret < t.len) {
-                t.remove(t.caret, t.next(t.caret));
-                changed = true;
-            },
-            .left => t.caret = t.prev(t.caret),
-            .right => t.caret = t.next(t.caret),
-            .home => t.caret = 0,
-            .end => t.caret = t.len,
-            .select_all => {},
-            .enter, .escape, .tab => {},
-        };
+        for (in.keys[0..in.key_count]) |k| {
+            if (t.all) switch (k) {
+                .backspace, .delete => {
+                    changed = changed or t.len > 0;
+                    t.set("");
+                    continue;
+                },
+                .left, .home => {
+                    t.all = false;
+                    t.caret = 0;
+                    continue;
+                },
+                .right, .end => t.all = false,
+                .select_all, .enter, .escape, .tab => {},
+            };
+            switch (k) {
+                .backspace => if (t.caret > 0) {
+                    t.remove(t.prev(t.caret), t.caret);
+                    changed = true;
+                },
+                .delete => if (t.caret < t.len) {
+                    t.remove(t.caret, t.next(t.caret));
+                    changed = true;
+                },
+                .left => t.caret = t.prev(t.caret),
+                .right => t.caret = t.next(t.caret),
+                .home => t.caret = 0,
+                .end => t.caret = t.len,
+                .select_all => t.all = t.len > 0,
+                .enter, .escape, .tab => {},
+            }
+        }
         // Control characters are keys, not text.
         var rest = in.typed();
         while (rest.len > 0) {
@@ -206,6 +225,7 @@ pub const TextBuf = struct {
                 rest = rest[1..];
                 continue;
             }
+            if (t.all) t.set("");
             t.insert(ch);
             changed = true;
             rest = rest[ch.len..];
@@ -528,6 +548,7 @@ pub const Ui = struct {
             u.focus = key;
             u.focus_claimed = true;
             t.caret = t.len;
+            t.all = false;
         }
         // A click elsewhere: `end` clears the focus unless another field took it.
         var changed = false;
@@ -555,6 +576,12 @@ pub const Ui = struct {
         const caret_x = u.measure(font, shown[0..caret_bytes]);
         const shift = @max(0, caret_x - inner.w + u.px(2));
         const tr: Rect = .{ .x = inner.x - shift, .y = r.y, .w = inner.w + shift + u.px(400), .h = r.h };
+        if (!u.focused(key)) t.all = false;
+        if (t.all) {
+            const sh = u.px(20);
+            const w = u.measure(font, shown);
+            u.fill(.{ .x = inner.x - shift, .y = r.y + @divTrunc(r.h - sh, 2), .w = w, .h = sh }, p.hover);
+        }
         if (shown.len == 0 and !u.focused(key)) {
             u.text(inner, style.placeholder, font, p.muted, .left);
         } else u.text(tr, shown, font, p.ink, .left);
@@ -634,6 +661,28 @@ test "text fields edit by character, not by byte" {
     in.addKey(.home);
     in.addKey(.backspace);
     try testing.expect(!t.edit(&in));
+}
+
+test "select all, then typing replaces the text" {
+    var t: TextBuf = .init("1080");
+    var in: Input = .{};
+    in.addKey(.select_all);
+    in.addText("1081");
+    try testing.expect(t.edit(&in));
+    try testing.expectEqualStrings("1081", t.slice());
+    try testing.expect(!t.all);
+    in = .{};
+    in.addKey(.select_all);
+    in.addKey(.backspace);
+    try testing.expect(t.edit(&in));
+    try testing.expectEqualStrings("", t.slice());
+    t.set("abc");
+    in = .{};
+    in.addKey(.select_all);
+    in.addKey(.left);
+    in.addText("x");
+    _ = t.edit(&in);
+    try testing.expectEqualStrings("xabc", t.slice());
 }
 
 test "a click focuses a field, typing fills it, a click elsewhere ends it" {
