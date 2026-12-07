@@ -27,16 +27,19 @@ pub const ParseError = error{ NotAResponse, Malformed };
 
 /// A DNS response: the name that was asked for, and an iterator over the
 /// A and AAAA records that answer it: of class IN, for that name or for an
-/// alias a CNAME before them led to. Other records in the answer section
-/// (anything a server cared to add) are not the question's.
+/// alias a CNAME before them led to, and lasting no longer than the
+/// CNAMEs that led there. Other records in the answer section (anything a
+/// server cared to add) are not the question's.
 pub const Response = struct {
     msg: []const u8,
     question: Name,
     /// Offset of the next unread answer record.
     pos: usize,
     remaining: u16,
-    /// The question's name and the aliases followed so far, by hash.
+    /// The question's name and the aliases followed so far, by hash, each
+    /// with the shortest TTL on the way to it.
     names: [max_names]u64 = undefined,
+    reach: [max_names]u32 = undefined,
     names_len: u8 = 1,
 
     /// The question's name and up to seven aliases.
@@ -54,6 +57,7 @@ pub const Response = struct {
         var r: Response = .{ .msg = msg, .question = .{}, .pos = 12, .remaining = read16(msg, 6) };
         r.pos = try readName(msg, r.pos, &r.question);
         r.names[0] = hashName(r.question.slice());
+        r.reach[0] = std.math.maxInt(u32);
         r.pos += 4; // QTYPE, QCLASS
         for (1..qdcount) |_| r.pos = try skipName(msg, r.pos) + 4;
         if (r.pos > msg.len) return error.Malformed;
@@ -75,15 +79,19 @@ pub const Response = struct {
             const data_at = at + 10;
             if (data_at + rdlen > r.msg.len) return error.Malformed;
             r.pos = data_at + rdlen;
-            if (class != class_in or !r.answers(owner.slice())) continue;
+            if (class != class_in) continue;
+            const via = r.reach[r.indexOf(owner.slice()) orelse continue];
             const data = r.msg[data_at..r.pos];
             switch (rtype) {
-                type_a => if (data.len == 4) return .{ .ip = pattern.ipFromV4(data[0..4].*), .ttl = ttl },
-                type_aaaa => if (data.len == 16) return .{ .ip = pattern.ipFromV6(data[0..16].*), .ttl = ttl },
-                type_cname => if (r.names_len < max_names) {
+                type_a => if (data.len == 4) return .{ .ip = pattern.ipFromV4(data[0..4].*), .ttl = @min(ttl, via) },
+                type_aaaa => if (data.len == 16) return .{ .ip = pattern.ipFromV6(data[0..16].*), .ttl = @min(ttl, via) },
+                type_cname => {
                     var alias: Name = .{};
-                    _ = try readName(r.msg, data_at, &alias);
+                    // The alias may point anywhere, but must fill the record.
+                    if (try readName(r.msg, data_at, &alias) != r.pos) return error.Malformed;
+                    if (r.names_len == max_names) continue;
                     r.names[r.names_len] = hashName(alias.slice());
+                    r.reach[r.names_len] = @min(ttl, via);
                     r.names_len += 1;
                 },
                 else => {},
@@ -92,8 +100,8 @@ pub const Response = struct {
         return null;
     }
 
-    fn answers(r: *const Response, owner: []const u8) bool {
-        return std.mem.indexOfScalar(u64, r.names[0..r.names_len], hashName(owner)) != null;
+    fn indexOf(r: *const Response, owner: []const u8) ?usize {
+        return std.mem.indexOfScalar(u64, r.names[0..r.names_len], hashName(owner));
     }
 
     fn hashName(name: []const u8) u64 {
@@ -367,7 +375,7 @@ test "answers are attributed to the question name" {
     try testing.expectEqualStrings("www.example.com", r.question.slice());
     const a = (try r.next()).?;
     try testing.expectEqual(pattern.parseIp("93.184.216.34").?, a.ip);
-    try testing.expectEqual(@as(u32, 256), a.ttl);
+    try testing.expectEqual(@as(u32, 60), a.ttl); // the A says 256, but the CNAME only 60
     try testing.expectEqual(pattern.parseIp("2606:2800::1").?, (try r.next()).?.ip);
     try testing.expectEqual(@as(?Record, null), try r.next());
 }
@@ -499,11 +507,19 @@ test "only records for the question or its aliases, of class IN, answer it" {
         1, 'a', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1, // a.test A IN (offset 12)
         1, 'd', 0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 4, // d.test A: not asked for
         0xc0, 12, 0, 1, 0, 3, 0, 0, 0, 60, 0, 4, 198, 51, 100, 3, // a.test A, class CHAOS
-        0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, 'b', 0xc0, 14, // a.test CNAME b.test (b.test at 70)
+        0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 30, 0, 4, 1, 'b', 0xc0, 14, // a.test CNAME b.test (b.test at 70), TTL 30
         0xc0, 70, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1, // b.test A: the answer
         1, 'c', 0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 9, // c.test A: not asked for
     };
     var r = try Response.parse(&msg);
-    try testing.expectEqual(pattern.parseIp("192.0.2.1").?, (try r.next()).?.ip);
+    const got = (try r.next()).?;
+    try testing.expectEqual(pattern.parseIp("192.0.2.1").?, got.ip);
+    try testing.expectEqual(30, got.ttl); // no longer than the CNAME
     try testing.expectEqual(@as(?Record, null), try r.next());
+
+    // A CNAME whose name ends short of its record's end is malformed.
+    var short = msg;
+    short[69] = 5; // RDLENGTH 5: one byte past the name
+    r = try Response.parse(short[0..]);
+    try testing.expectError(error.Malformed, r.next());
 }

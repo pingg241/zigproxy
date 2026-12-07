@@ -1,8 +1,9 @@
 # zigproxy
 
 Per-application transparent proxying, written in Zig. Chosen programs'
-TCP and UDP traffic goes through SOCKS5 or HTTP proxies (or chains of
-them), goes direct, or is blocked, without the programs knowing.
+traffic goes through a proxy, goes direct, or is blocked, without the
+programs knowing: TCP through SOCKS5 or HTTP proxies or chains of them,
+UDP through a single SOCKS5 proxy.
 
 The design follows what [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge)
 (MIT) does, rebuilt from scratch rather than translated: one portable

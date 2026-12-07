@@ -158,7 +158,10 @@ leaving: same id and question, from the server asked, to the port that
 asked, once, within ten seconds. Anyone can send a datagram from port 53;
 only someone who saw the query can answer it, as the resolver itself
 requires. Answers a SOCKS5 proxy carries back are learned in the relay,
-which already takes them only from the destination asked.
+which already takes them only from the destination asked. Within an
+answer, only address records of class IN count, for the name asked or an
+alias its CNAMEs lead to (eight names at most), and each lasts no longer
+than the CNAMEs on the way to it.
 
 - Within the answer's TTL the name is *fresh*: rules can match it, and a
   proxy with `send_domain` is given the name instead of the address.
