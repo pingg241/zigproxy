@@ -50,12 +50,12 @@ jobs:
           else powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Format-List; (Get-CimInstance Win32_OperatingSystem).Caption"; fi
       - name: Build
         shell: bash
-        run: zig build check -Doptimize=ReleaseSafe ${WINDIVERT_ARG:-}
+        run: zig build check -Doptimize=ReleaseSafe -Ddesktop=false ${WINDIVERT_ARG:-}
       - name: Benchmark
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then as_root=(sudo -E env "PATH=$PATH"); fi
-          "${as_root[@]}" zig build bench -Doptimize=ReleaseSafe -Dbench-quick=${{ inputs.quick == true }} ${WINDIVERT_ARG:-} | tee bench.md
+          "${as_root[@]}" zig build bench -Doptimize=ReleaseSafe -Ddesktop=false -Dbench-quick=${{ inputs.quick == true }} ${WINDIVERT_ARG:-} | tee bench.md
           { echo "Commit \`${GITHUB_SHA::7}\` on the ${ImageOS:-unknown} runner image ${ImageVersion:-}."; echo; cat bench.md; } >> "$GITHUB_STEP_SUMMARY"
       - name: Unload WinDivert
         if: always() && runner.os == 'Windows'

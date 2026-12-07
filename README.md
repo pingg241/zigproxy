@@ -213,8 +213,10 @@ that goes to the same SOCKS5 proxy. The servers and the proxy run inside
 the benchmark, on loopback, so the numbers show the cost of the relay and
 the redirect, not of a network. The setups take turns, one round each per
 repetition, after one smaller uncounted run of each test. Each figure is
-the median of three rounds; the report also counts the runs that failed,
-lists every run, and the client says where and why a connection failed.
+the median of the rounds that succeeded, out of three; rounds that failed
+are counted apart, so a figure says how fast things went when they
+worked, not how often they did. The report lists every round, and the
+client says where and why a connection failed.
 
 ```sh
 sudo zig build bench -Doptimize=ReleaseSafe                       # Linux, as root
@@ -261,9 +263,10 @@ idle.
 | UDP round trip, p50 (µs) | 44 | | 227 | 355 |
 | UDP flood: delivered (MiB/s), lost | 278, 0.4% | | 10, 77% | 4, 89% |
 
-¹ One of the three runs failed: in the connection test, a connection was
-closed before its first byte came back; in the download, connecting to
-zigproxy timed out after 30 s.
+¹ The median of the two rounds that succeeded; the third failed. In the
+connection test, a connection was closed before its first byte came
+back; in the download, connecting timed out after 30 s. These are two
+different failures, and neither cause is known yet.
 
 zigproxy itself used 5.7 to 8.8 s of CPU per GiB and 18 to 24 s per 1000
 connections, about 190 KiB per held connection and 17 MiB when idle.
@@ -281,9 +284,10 @@ What this shows:
 - On Windows, about 500 connections could be held open through the
   `direct` rule and 340 through SOCKS5. At that point zigproxy logged
   "too busy, dropping a connection": it could not start the work for a
-  new connection. Through SOCKS5 the benchmark's own proxy stopped first,
-  so the test machine, not only zigproxy, runs into this limit. Its cause
-  is not known yet.
+  new connection. Through SOCKS5 the connection was closed with no
+  warning from zigproxy, which suggests that the benchmark's own SOCKS5
+  proxy gave out first; that is not proven. The cause of either limit is
+  not known yet.
 - UDP floods lose many datagrams through the relay on both systems; UDP
   round trips at a normal pace lost none.
 
