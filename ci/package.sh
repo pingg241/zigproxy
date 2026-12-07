@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Builds the release archives into $1 (default dist): one per platform, each
+# a folder with the program, README.md and LICENSE, plus SHA256SUMS. The
+# version is build.zig.zon's. Archives are reproducible: entries sorted,
+# owners and times fixed (to the last commit's, or SOURCE_DATE_EPOCH).
+# WinDivert is not bundled; the README says where to get it.
+set -euo pipefail
+out=${1:-dist}
+version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
+[ -n "$version" ] || { echo "no version in build.zig.zon" >&2; exit 1; }
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
+stamp="@$SOURCE_DATE_EPOCH"
+
+# Zig target, then the name in the archive. Windows ARM64 is left out:
+# WinDivert has no ARM64 build.
+targets=(
+  x86_64-linux-musl:x86_64-linux
+  aarch64-linux-musl:aarch64-linux
+  x86_64-macos:x86_64-macos
+  aarch64-macos:aarch64-macos
+  x86_64-windows:x86_64-windows
+)
+
+rm -rf "$out" && mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+for pair in "${targets[@]}"; do
+  target=${pair%%:*}
+  name=zigproxy-$version-${pair##*:}
+  zig build -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$work/$target"
+  mkdir "$work/$name"
+  case $target in
+    *windows*) exe=zigproxy.exe ;;
+    *) exe=zigproxy ;;
+  esac
+  cp "$work/$target/bin/$exe" README.md LICENSE "$work/$name/"
+  touch -d "$stamp" "$work/$name" "$work/$name"/*
+  case $target in
+    *windows*) (cd "$work" && zip -qrX "$out/$name.zip" "$name") ;;
+    *) tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime="$stamp" -cf - "$name" | gzip -9n > "$out/$name.tar.gz" ;;
+  esac
+done
+
+(cd "$out" && sha256sum -- *.tar.gz *.zip > SHA256SUMS)
+echo "zigproxy $version:"
+cat "$out/SHA256SUMS"

@@ -142,6 +142,17 @@ zig build -Dtarget=x86_64-windows -Dwindivert=<dir with WinDivert.dll>
 The end-to-end suite intercepts for real and needs root or administrator;
 it skips without, unless built with `-De2e-required`.
 
+## Releases
+
+`ci/package.sh` builds the release archives and `SHA256SUMS` into `dist/`.
+Pushing a tag `v<version>` (the version in `build.zig.zon`) for a commit on
+main publishes a release from them, with `.github/release-notes/<tag>.md` as
+its notes:
+
+```sh
+git tag v0.1.0 origin/main && git push origin v0.1.0
+```
+
 ## License
 
 MIT. WinDivert, which the Windows build loads at run time, is LGPL-3.0 or

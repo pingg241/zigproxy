@@ -1,0 +1,65 @@
+name: Release
+
+# Publishes a GitHub release when a v* tag is pushed. Nothing else starts it:
+# the tag is the maintainer's decision to release. The tag must name the
+# version in build.zig.zon, point at a commit on main, and have its notes in
+# .github/release-notes/<tag>.md; otherwise the run stops before building.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: 0.17.1
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match build.zig.zon's version $version (expected v$version)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $TAG points at $GITHUB_SHA, which is not on main"
+            exit 1
+          fi
+          if [ ! -f ".github/release-notes/$TAG.md" ]; then
+            echo "::error::no release notes: add .github/release-notes/$TAG.md"
+            exit 1
+          fi
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build packages
+        run: ci/package.sh dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "zigproxy ${TAG#v}" \
+            --notes-file ".github/release-notes/$TAG.md" \
+            --verify-tag
