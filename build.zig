@@ -63,7 +63,17 @@ pub fn build(b: *std.Build) void {
     // the control interface. On Windows it uses GDI; on Linux (glibc) it
     // links the system's X11, cairo and pango, which need their development
     // packages to build.
-    const desktop_imports: []const std.Build.Module.Import = &.{.{ .name = "core", .module = core }};
+    // Test builds only: the Linux window lists every text it drew, and where,
+    // in $ZIGPROXY_APP_DUMP so a script can click buttons by their labels.
+    // Off by default and in every shipped build, since that text can hold
+    // proxy addresses and connection details.
+    const ui_dump = b.option(bool, "ui-dump", "Test builds only: let the Linux desktop app list what it drew in $ZIGPROXY_APP_DUMP") orelse false;
+    const desktop_options = b.addOptions();
+    desktop_options.addOption(bool, "ui_dump", ui_dump);
+    const desktop_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "core", .module = core },
+        .{ .name = "desktop_options", .module = desktop_options.createModule() },
+    };
     const desktop_os = switch (target.result.os.tag) {
         .windows => true,
         .linux => target.result.abi.isGnu(),

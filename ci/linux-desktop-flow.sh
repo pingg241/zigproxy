@@ -60,6 +60,16 @@ close_app() {
   pid=
 }
 
+# A shipped build must ignore $ZIGPROXY_APP_DUMP.
+if [ -n "${RELEASE_APP:-}" ]; then
+  "$(realpath "$RELEASE_APP")" &
+  pid=$!
+  sleep 2
+  [ -e "$ZIGPROXY_APP_DUMP" ] && fail "the shipped build wrote what it drew to disk"
+  close_app
+  echo "the shipped build writes nothing to \$ZIGPROXY_APP_DUMP"
+fi
+
 open_app
 echo "opened"
 
@@ -84,10 +94,16 @@ for _ in $(seq 1 30); do [ -f "$config" ] && break; sleep 0.1; done
 [ -f "$config" ] || fail "no configuration was saved"
 echo "--- saved configuration:"
 cat "$config"
-grep -q '"office"' "$config" || fail "the proxy's name was not saved"
-grep -q '1081' "$config" || fail "the proxy's port was not saved"
-grep -q '"curl"' "$config" || fail "the rule's program was not saved"
-grep -q '"block"' "$config" || fail "the rule's action was not saved"
+python3 - "$config" <<'PY' || fail "the saved configuration is not what was entered"
+import json, sys
+doc = json.load(open(sys.argv[1]))
+proxies = [p for p in doc["proxies"] if p.get("name") == "office"]
+assert len(proxies) == 1, f"one proxy named office, got {doc['proxies']}"
+assert proxies[0]["port"] == 1081, f"port 1081, got {proxies[0]}"
+rules = [r for r in doc["rules"] if r.get("processes") == ["curl"]]
+assert len(rules) == 1, f"one rule for curl, got {doc['rules']}"
+assert rules[0]["action"] == "block", f"curl blocked, got {rules[0]}"
+PY
 close_app
 
 open_app

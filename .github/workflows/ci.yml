@@ -168,7 +168,9 @@ jobs:
           echo "Linux desktop window opened in both looks without the core." >> "$GITHUB_STEP_SUMMARY"
       - name: Add a proxy and a rule, save, reopen
         run: |
-          xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-flow.sh
+          zig build -Doptimize=ReleaseSafe -Dui-dump --prefix ui-test
+          APP=ui-test/bin/zigproxy-app RELEASE_APP=bundle/bin/zigproxy-app \
+            xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-flow.sh
           echo "Linux desktop: a proxy and a rule added by clicks were saved and still there after reopening." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

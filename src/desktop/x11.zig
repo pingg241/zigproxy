@@ -10,6 +10,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ui = @import("ui.zig");
 const App = @import("App.zig");
+const desktop_options = @import("desktop_options");
 
 // ------------------------------------------------------------ the API used ---
 
@@ -395,8 +396,9 @@ const Win = struct {
     atoms: struct { delete: Atom = 0, protocols: Atom = 0, clipboard: Atom = 0, utf8: Atom = 0, paste: Atom = 0, net_name: Atom = 0, variant: Atom = 0 } = .{},
     variant_dark: ?bool = null,
     closing: bool = false,
-    /// Set by ZIGPROXY_APP_DUMP: after each paint, every text drawn and its
-    /// place go to this file, so a test can find a button by its label.
+    /// Set by ZIGPROXY_APP_DUMP in builds made with -Dui-dump only: after
+    /// each paint, every text drawn and its place go to this file, so a test
+    /// can find a button by its label.
     dump: ?[]const u8 = null,
     launcher: Launcher,
 
@@ -859,7 +861,7 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
         .gpa = gpa,
         .io = io,
         .dpy = dpy,
-        .dump = env("ZIGPROXY_APP_DUMP"),
+        .dump = if (desktop_options.ui_dump) env("ZIGPROXY_APP_DUMP") else null,
         .launcher = .{
             .gpa = gpa,
             .io = io,
