@@ -126,7 +126,6 @@ const Memory = struct { idle_rss: u64 = 0, peak_rss: u64 = 0 };
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
-    const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var quick = false;
     var reps: usize = 3;
@@ -198,7 +197,7 @@ pub fn main(init: std.process.Init) !u8 {
                 std.debug.print("zigproxy did not start intercepting: {t}\n", .{err});
                 return 1;
             };
-            memory[si].idle_rss = running.?.usage(io, gpa).rss;
+            memory[si].idle_rss = running.?.usage(io).rss;
         }
         defer if (running) |*r| r.stop(io);
 
@@ -208,7 +207,7 @@ pub fn main(init: std.process.Init) !u8 {
             const cell = &cells[si][ti];
             const n = if (step.once) 1 else reps;
             for (0..n) |_| {
-                const s = measure(io, gpa, if (running) |*r| r else null, &scope, sc, step, quick, .{
+                const s = measure(io, if (running) |*r| r else null, &scope, sc, step, quick, .{
                     .bulk = bulk_server.address(),
                     .echo = echo_server.address(),
                     .udp_echo = udp_echo_server.address(),
@@ -224,7 +223,7 @@ pub fn main(init: std.process.Init) !u8 {
                 std.debug.print("  {s} x{d}: {d} ms\n", .{ step.workload, step.streams, s.ns / std.time.ns_per_ms });
             }
         }
-        if (running) |*r| memory[si].peak_rss = r.usage(io, gpa).peak_rss;
+        if (running) |*r| memory[si].peak_rss = r.usage(io).peak_rss;
     }
 
     var out_buf: [4096]u8 = undefined;
@@ -242,7 +241,7 @@ const Addresses = struct {
     socks_port: u16,
 };
 
-fn measure(io: Io, gpa: std.mem.Allocator, running: ?*Running, scope: *const Scope, sc: Scenario, step: Step, quick: bool, at: Addresses, sink: *UdpSink) !Sample {
+fn measure(io: Io, running: ?*Running, scope: *const Scope, sc: Scenario, step: Step, quick: bool, at: Addresses, sink: *UdpSink) !Sample {
     const dst = switch (step.target) {
         .bulk => at.bulk,
         .echo => at.echo,
@@ -262,7 +261,7 @@ fn measure(io: Io, gpa: std.mem.Allocator, running: ?*Running, scope: *const Sco
         if (sc.socks_in_app) try std.fmt.bufPrint(&bufs[4], "{d}", .{at.socks_port}) else "0",
     };
 
-    const before: Usage = if (running) |r| r.usage(io, gpa) else .{};
+    const before: Usage = if (running) |r| r.usage(io) else .{};
     sink.reset();
     var s: Sample = .{ .count = count, .rss_before = before.rss, .threads_before = before.threads };
     const hold = std.mem.eql(u8, step.workload, "hold");
@@ -273,7 +272,7 @@ fn measure(io: Io, gpa: std.mem.Allocator, running: ?*Running, scope: *const Sco
         var held: [5]u8 = undefined;
         _ = try reader.interface.readSliceShort(&held);
         if (running) |r| {
-            const u = r.usage(io, gpa);
+            const u = r.usage(io);
             s.rss_held = u.rss;
             s.threads_held = u.threads;
         }
@@ -287,7 +286,7 @@ fn measure(io: Io, gpa: std.mem.Allocator, running: ?*Running, scope: *const Sco
         else => return error.ClientFailed,
     }
     try parse(&s, line[0..len]);
-    if (running) |r| s.cpu_ns = r.usage(io, gpa).cpu_ns -| before.cpu_ns;
+    if (running) |r| s.cpu_ns = r.usage(io).cpu_ns -| before.cpu_ns;
     if (step.target == .udp_sink) {
         // Let the last datagrams land.
         try io.sleep(.fromMilliseconds(300), .awake);
@@ -649,20 +648,23 @@ const Running = struct {
         Io.Dir.cwd().deleteFile(io, config_name) catch {};
     }
 
-    fn usage(r: *const Running, io: Io, gpa: std.mem.Allocator) Usage {
+    fn usage(r: *const Running, io: Io) Usage {
         return switch (builtin.os.tag) {
-            .linux => linuxUsage(io, gpa, r.child.id.?) catch .{},
+            .linux => linuxUsage(io, r.child.id.?) catch |err| {
+                std.debug.print("  reading zigproxy's usage: {t}\n", .{err});
+                return .{};
+            },
             .windows => windowsUsage(r.child.id.?),
             else => .{},
         };
     }
 };
 
-fn linuxUsage(io: Io, gpa: std.mem.Allocator, pid: linux.pid_t) !Usage {
+fn linuxUsage(io: Io, pid: linux.pid_t) !Usage {
     var u: Usage = .{};
     var path_buf: [64]u8 = undefined;
-    const stat = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}), gpa, .limited(4096));
-    defer gpa.free(stat);
+    var buf: [16 * 1024]u8 = undefined;
+    const stat = try readProc(io, try std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}), &buf);
     // Fields after the name: state is the first, utime the 12th, stime the 13th.
     var fields = std.mem.tokenizeScalar(u8, stat[(std.mem.lastIndexOfScalar(u8, stat, ')') orelse return error.BadStat) + 1 ..], ' ');
     var ticks: u64 = 0;
@@ -672,8 +674,7 @@ fn linuxUsage(io: Io, gpa: std.mem.Allocator, pid: linux.pid_t) !Usage {
         if (k == 12) break;
     }
     u.cpu_ns = ticks * (std.time.ns_per_s / 100); // USER_HZ
-    const status = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "/proc/{d}/status", .{pid}), gpa, .limited(16 * 1024));
-    defer gpa.free(status);
+    const status = try readProc(io, try std.fmt.bufPrint(&path_buf, "/proc/{d}/status", .{pid}), &buf);
     var lines = std.mem.tokenizeScalar(u8, status, '\n');
     while (lines.next()) |l| {
         const colon = std.mem.indexOfScalar(u8, l, ':') orelse continue;
@@ -685,6 +686,14 @@ fn linuxUsage(io: Io, gpa: std.mem.Allocator, pid: linux.pid_t) !Usage {
         if (std.mem.eql(u8, key, "Threads")) u.threads = n;
     }
     return u;
+}
+
+/// A file in /proc, which reports no size: read until its end.
+fn readProc(io: Io, path: []const u8, buf: []u8) ![]u8 {
+    const file = try Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return buf[0..try reader.interface.readSliceShort(buf)];
 }
 
 const win = struct {
