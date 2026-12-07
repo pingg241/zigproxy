@@ -23,7 +23,7 @@ relay and rule engine, and a small redirect per platform. See
 | Loopback destinations | with `"localhost": true` in a rule | with `"localhost": true` in a rule | never, nor the host's own addresses |
 | Host-name rules | from DNS seen on the host | from DNS seen on the host | not available (no DNS sniffer yet) |
 | Who sent a UDP datagram | the socket, exactly | the process, from the UDP table, remembered 10 s per endpoint | n/a |
-| Reload | `SIGHUP` | not available | `SIGHUP` |
+| Reload | `SIGHUP`, or the console | the console (`--ui`) | `SIGHUP`, or the console |
 | Changes to the system | none that outlive the process | an inbound firewall rule for the relay port while running | rules in the anchor, and a claim file in /var/run |
 | After a forced kill | interception ends with the process | interception ends with the process; the firewall rule is swept at the next start | the rules keep redirecting until the next start clears them |
 
@@ -40,11 +40,27 @@ zigproxy run config.json         # intercept until Ctrl+C or SIGTERM
 zigproxy run config.json --scope /sys/fs/cgroup/browsers           # Linux
 zigproxy run config.json --scope "C:\Program Files\Mozilla Firefox\*"  # Windows
 zigproxy run config.json --scope alice                             # macOS
+zigproxy run config.json --ui 7070   # also serve the console on 127.0.0.1:7070
 zigproxy version
 ```
 
 A reload keeps running connections on the rules they started with; an
 invalid file leaves the running configuration in place.
+
+### Console
+
+`--ui <port>` serves a small web console on `127.0.0.1` only, and the run
+prints its address with an access token after `#`. The console shows the
+live connections with the rule and proxy each one took, hit counts for every
+rule, and the proxies; it can edit the rule chain, the proxies and the raw
+file, check a file before saving it, reload and stop. Saving validates the
+text, writes it to the configuration file and reloads, so an edit is never
+applied without also being on disk.
+
+Every request needs the token, and requests whose `Host` or `Origin` is not
+the console's own address are refused, so other web pages open in the same
+browser cannot drive it. The page follows the system's light or dark theme,
+and the button beside the address switches it.
 
 On Windows, put `WinDivert.dll` and `WinDivert64.sys` from
 [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases) next to

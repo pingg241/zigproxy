@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>zigproxy</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="mark">zigproxy<span>/</span></div>
+  <div class="state" id="state"><i></i><b>连接中</b><span class="mono" id="uptime"></span></div>
+  <div class="where mono" id="where"></div>
+  <div class="grow"></div>
+  <div class="where mono" id="config-path"></div>
+  <button type="button" class="icon" id="theme" aria-label="切换主题" title="主题：跟随系统">
+  </button>
+  <button type="button" class="btn" id="reload">重新加载</button>
+  <button type="button" class="btn solid" id="stop">停止</button>
+</header>
+
+<section class="figures" id="figures" aria-label="概况"></section>
+
+<nav class="tabs" aria-label="页面">
+  <a href="#flows" data-page="flows">连接 <span class="mono" id="n-flows"></span></a>
+  <a href="#rules" data-page="rules">规则链 <span class="mono" id="n-rules"></span></a>
+  <a href="#proxies" data-page="proxies">代理 <span class="mono" id="n-proxies"></span></a>
+  <a href="#config" data-page="config">配置</a>
+</nav>
+
+<div class="banner" id="banner" hidden></div>
+
+<main id="page-flows" class="page split" hidden>
+  <section class="primary">
+    <div class="toolbar">
+      <label class="search">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="5"></circle><path d="M11 11l3.5 3.5"></path></svg>
+        <span class="sr">筛选连接</span>
+        <input type="search" id="filter" placeholder="按进程、主机、端口筛选" autocomplete="off">
+      </label>
+      <div class="segmented" role="group" aria-label="去向" id="verdicts">
+        <button type="button" data-v="" aria-pressed="true">全部</button>
+        <button type="button" data-v="proxy" aria-pressed="false">代理</button>
+        <button type="button" data-v="direct" aria-pressed="false">直连</button>
+        <button type="button" data-v="block" aria-pressed="false">阻断</button>
+      </div>
+      <label class="check"><input type="checkbox" id="live" checked>实时</label>
+      <label class="check"><input type="checkbox" id="closed" checked>含已结束</label>
+    </div>
+    <div class="scroll">
+      <table class="flows">
+        <thead><tr>
+          <th>进程</th><th>目的地</th><th>协议</th><th>规则</th><th>去向</th><th class="num">↑ / ↓</th><th class="num">时长</th>
+        </tr></thead>
+        <tbody id="flow-rows"></tbody>
+      </table>
+    </div>
+    <p class="foot" id="flow-foot"></p>
+  </section>
+  <aside class="side">
+    <div class="side-head"><h2>规则 <span class="muted">自上而下，首个命中生效</span></h2><a href="#rules">编辑</a></div>
+    <ol class="mini-rules" id="mini-rules"></ol>
+    <div class="side-head"><h2>代理</h2><a href="#proxies">编辑</a></div>
+    <ul class="mini-proxies" id="mini-proxies"></ul>
+  </aside>
+</main>
+
+<main id="page-rules" class="page" hidden>
+  <section class="chain">
+    <div class="page-head">
+      <h1>规则链</h1>
+      <p class="muted">每条连接从上往下比对，停在第一条命中的规则；没有命中的走直连。</p>
+      <div class="grow"></div>
+      <div class="actions" id="rule-actions"></div>
+    </div>
+    <ol class="rules" id="rules"></ol>
+  </section>
+</main>
+
+<main id="page-proxies" class="page" hidden>
+  <section class="chain">
+    <div class="page-head">
+      <h1>代理</h1>
+      <p class="muted">SOCKS5 和 HTTP 代理，或把几个串成一条链。只有单个 SOCKS5 代理能走 UDP。</p>
+      <div class="grow"></div>
+      <div class="actions" id="proxy-actions"></div>
+    </div>
+    <ol class="proxies" id="proxies"></ol>
+  </section>
+</main>
+
+<main id="page-config" class="page" hidden>
+  <section class="chain">
+    <div class="page-head">
+      <h1>配置</h1>
+      <p class="muted">正在运行的配置文件原文。保存前会先校验，保存后立即重新加载；已经建立的连接沿用旧规则。</p>
+    </div>
+    <div class="settings" id="settings"></div>
+    <label class="sr" for="source">配置文件</label>
+    <textarea id="source" class="source mono" spellcheck="false" autocomplete="off"></textarea>
+    <div class="editor-bar">
+      <span class="muted" id="source-state"></span>
+      <div class="grow"></div>
+      <button type="button" class="btn" id="source-revert">还原</button>
+      <button type="button" class="btn" id="source-check">校验</button>
+      <button type="button" class="btn solid" id="source-save">保存并应用</button>
+    </div>
+  </section>
+</main>
+
+<div class="locked" id="locked" hidden>
+  <h1>需要访问口令</h1>
+  <p>请用 zigproxy 启动时打印的完整地址打开控制台，地址 # 后面那段就是口令。</p>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

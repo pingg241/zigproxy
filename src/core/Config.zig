@@ -19,6 +19,8 @@ rules: []const Rule,
 relay: Relay,
 /// What happens to UDP that a rule sends to a proxy unable to carry it.
 udp_fallback: UdpFallback,
+/// The JSON this configuration was read from, as written.
+source: []const u8 = "",
 
 /// How to let UDP a proxy cannot carry go direct, for warnings about it.
 pub const udp_direct_hint = "If it should go direct instead, set \"udp_fallback\": \"direct\", " ++
@@ -204,6 +206,7 @@ pub fn parse(gpa: Allocator, json: []const u8, diag: *Diagnostic) ParseError!Con
         .rules = try compileRules(a, proxies, default_proxy, spec.rules, diag),
         .relay = spec.relay,
         .udp_fallback = spec.udp_fallback,
+        .source = try a.dupe(u8, json),
     };
 }
 

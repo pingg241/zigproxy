@@ -120,6 +120,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
         .{ .name = "macos", .root = "src/platform/root.zig", .imports = platform_imports, .os = .macos },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
+        .{ .name = "console", .root = "src/app/console.zig", .imports = app_imports },
         .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{
             .{ .name = "core", .module = core },
             .{ .name = "engine", .module = engine },
