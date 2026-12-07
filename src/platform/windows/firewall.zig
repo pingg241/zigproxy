@@ -109,12 +109,14 @@ pub const Found = struct { rule: Rule, ours: bool };
 /// leftovers alike; ours if made by `exe`.
 pub fn list(gpa: Allocator, io: Io, exe: []const u8) ![]Found {
     var script: Script = .{};
-    // A group with no rules is "not found"; any other error fails.
+    // A group with no rules is "not found", and a rule removed while it is
+    // read (another run stopping) is passed over; any other error fails.
     script.print(
         \\$rules = @(Get-NetFirewallRule -Group '{s}' -ErrorAction SilentlyContinue -ErrorVariable failed)
         \\if ($failed | Where-Object {{ $_.CategoryInfo.Category -ne 'ObjectNotFound' }}) {{ exit 2 }}
         \\foreach ($r in $rules) {{
-        \\  $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter; $x = $r | Get-NetFirewallApplicationFilter
+        \\  try {{ $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter; $x = $r | Get-NetFirewallApplicationFilter }}
+        \\  catch {{ if (Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue) {{ throw }} else {{ continue }} }}
         \\  ($r.Name, $r.Direction, $r.Action, $r.Profile, $p.Protocol, ($p.LocalPort -join ','), ($a.LocalAddress -join ','), ($a.RemoteAddress -join ','), $x.Program) -join '|'
         \\}}
     , .{group});
