@@ -109,19 +109,25 @@ pub const Found = struct { rule: Rule, ours: bool };
 /// leftovers alike; ours if made by `exe`.
 pub fn list(gpa: Allocator, io: Io, exe: []const u8) ![]Found {
     var script: Script = .{};
-    // A group with no rules is "not found", and a rule removed while it is
-    // read (another run stopping) is passed over once asking for it again
-    // says it is not found; any other error fails.
+    // A group with no rules is "not found". A rule another run is adding or
+    // removing can fail to be read for a moment: it is read again, and
+    // passed over once asking for it says it is not found. Any other
+    // error, or one that lasts, fails.
     script.print(
         \\$rules = @(Get-NetFirewallRule -Group '{s}' -ErrorAction SilentlyContinue -ErrorVariable failed)
-        \\if ($failed | Where-Object {{ $_.CategoryInfo.Category -ne 'ObjectNotFound' }}) {{ exit 2 }}
+        \\if ($failed | Where-Object {{ $_.CategoryInfo.Category -ne 'ObjectNotFound' }}) {{ [Console]::Error.WriteLine($failed -join '; '); exit 2 }}
         \\foreach ($r in $rules) {{
-        \\  try {{ $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter; $x = $r | Get-NetFirewallApplicationFilter }}
-        \\  catch {{
-        \\    $null = Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue -ErrorVariable gone
-        \\    if ($gone -and $gone[0].CategoryInfo.Category -eq 'ObjectNotFound') {{ continue }}
-        \\    throw
+        \\  $read = $false
+        \\  for ($try = 1; $try -le 5; $try++) {{
+        \\    try {{ $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter; $x = $r | Get-NetFirewallApplicationFilter; $read = $true; break }}
+        \\    catch {{
+        \\      $null = Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue -ErrorVariable gone
+        \\      if ($gone -and $gone[0].CategoryInfo.Category -eq 'ObjectNotFound') {{ break }}
+        \\      if ($try -eq 5) {{ throw }}
+        \\      Start-Sleep -Milliseconds 200
+        \\    }}
         \\  }}
+        \\  if (-not $read) {{ continue }}
         \\  ($r.Name, $r.Direction, $r.Action, $r.Profile, $p.Protocol, ($p.LocalPort -join ','), ($a.LocalAddress -join ','), ($a.RemoteAddress -join ','), $x.Program) -join '|'
         \\}}
     , .{group});
@@ -209,7 +215,14 @@ pub const Script = struct {
     overflow: bool = false,
 
     const capacity = 4096;
-    const preamble = "$ErrorActionPreference = 'Stop'\n";
+    /// Errors stop the script and are written to stderr as plain text (not
+    /// the CLIXML PowerShell writes when it thinks a shell is reading).
+    const preamble =
+        \\$ErrorActionPreference = 'Stop'
+        \\$ProgressPreference = 'SilentlyContinue'
+        \\trap { [Console]::Error.WriteLine("$_ ($($_.CategoryInfo.Category))"); exit 1 }
+        \\
+    ;
     const head = [_][]const u8{ "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand" };
     const encoded_max = std.base64.standard.Encoder.calcSize(2 * (preamble.len + capacity));
 
@@ -255,7 +268,9 @@ pub const Script = struct {
     fn encode(s: *const Script, out: *[encoded_max]u8) ?[]const u8 {
         if (s.overflow) return null;
         var text: [preamble.len + capacity]u8 = undefined;
-        const all = std.fmt.bufPrint(&text, preamble ++ "{s}", .{s.buf[0..s.len]}) catch unreachable;
+        text[0..preamble.len].* = preamble.*;
+        @memcpy(text[preamble.len..][0..s.len], s.buf[0..s.len]);
+        const all = text[0 .. preamble.len + s.len];
         var wide: [text.len]u16 = undefined;
         const n = std.unicode.wtf8ToWtf16Le(&wide, all) catch return null;
         for (wide[0..n]) |*c| c.* = std.mem.nativeToLittle(u16, c.*);
