@@ -450,16 +450,20 @@ test "a killed run's firewall rule is swept when the program next starts, and no
     killed.child.kill(io);
     try testing.expect(left.exists(io));
 
-    // Rules of the user's: one only named like ours, and one named exactly
-    // as the killed run's process would name a leftover, but for another
-    // program and another purpose.
-    var lookalike_buf: [64]u8 = undefined;
-    const lookalike = try std.fmt.bufPrint(&lookalike_buf, "name=zigproxy-relay-{d}-1", .{left.pid});
-    const users = [_][]const u8{ "name=zigproxy-relay-mine", lookalike };
-    for (users) |name| try testing.expect(netsh(io, &.{ "add", "rule", name, "dir=in", "action=block", "protocol=TCP", "localport=1", "program=C:\\Windows\\System32\\notepad.exe" }));
-    defer for (users) |name| {
-        _ = netsh(io, &.{ "delete", "rule", name });
-    };
+    // Rules of the user's that look like the leftover: one displayed under
+    // its very id, for another program; and one in our group, with an id
+    // for the same process and port and the same program, that blocks.
+    const id = left.id();
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "name={s}", .{id.slice()});
+    try testing.expect(netsh(io, .{ "add", "rule", name, "dir=in", "action=block", "protocol=TCP", "localport=1", "program=C:\\Windows\\System32\\notepad.exe" }));
+    defer _ = netsh(io, .{ "delete", "rule", name });
+    const blocking: firewall.Rule = .{ .pid = left.pid, .port = left.port, .nonce = left.nonce +% 1 };
+    var add: firewall.Script = .{};
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    add.print("New-NetFirewallRule -Name '{s}' -DisplayName x -Group '" ++ firewall.group ++ "' -Direction Inbound -Action Block -Protocol TCP -LocalPort {d} -Program '{s}' | Out-Null", .{ blocking.id().slice(), left.port, try Run.exe(io, &exe_buf) });
+    try testing.expect(add.run(io));
+    defer _ = blocking.remove(io);
 
     // The next start sweeps before it adds its own rule.
     var next: Run = try .start(io, tmp.dir, base + 3);
@@ -467,7 +471,8 @@ test "a killed run's firewall rule is swept when the program next starts, and no
     const own = try next.rule(io);
     try testing.expect(!left.exists(io));
     try testing.expect(kept.exists(io));
-    for (users) |name| try testing.expect(netsh(io, &.{ "show", "rule", name }));
+    try testing.expect(blocking.exists(io));
+    try testing.expect(netsh(io, .{ "show", "rule", name }));
 
     // Once both are gone too, the start after that takes both their rules.
     running.child.kill(io);
@@ -476,10 +481,10 @@ test "a killed run's firewall rule is swept when the program next starts, and no
     const found = last.rule(io);
     last.child.kill(io);
     const lasts = try found;
-    var name_buf: [64]u8 = undefined;
-    defer _ = netsh(io, &.{ "delete", "rule", std.fmt.bufPrint(&name_buf, "name={f}", .{lasts}) catch unreachable });
+    defer _ = lasts.remove(io);
     try testing.expect(!kept.exists(io));
     try testing.expect(!own.exists(io));
+    try testing.expect(blocking.exists(io));
 }
 
 const firewall = @import("windows/firewall.zig");
@@ -489,6 +494,8 @@ const Run = struct {
     child: std.process.Child,
     port: u16,
 
+    /// With a scope no process is in: these runs only need their relays
+    /// and rules, and must not relay each other's connections.
     fn start(io: Io, dir: Io.Dir, relay_port: u16) !Run {
         var name_buf: [32]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "run-{d}.json", .{relay_port});
@@ -497,32 +504,34 @@ const Run = struct {
             \\{{"relay": {{"tcp_port": {d}, "udp_port": {d}}}}}
         , .{ relay_port, relay_port + 100 }) });
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const self = exe_buf[0..try std.process.executablePath(io, &exe_buf)];
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const exe = try std.fmt.bufPrint(&path_buf, "{s}\\zigproxy.exe", .{std.fs.path.dirname(self).?});
         return .{
-            .child = try std.process.spawn(io, .{ .argv = &.{ exe, "run", name }, .cwd = .{ .dir = dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit }),
+            .child = try std.process.spawn(io, .{ .argv = &.{ try exe(io, &exe_buf), "run", name, "--scope", "nothing-runs-as-this.exe" }, .cwd = .{ .dir = dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit }),
             .port = relay_port,
         };
+    }
+
+    /// The program, beside this test.
+    fn exe(io: Io, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+        var self_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const self = self_buf[0..try std.process.executablePath(io, &self_buf)];
+        return std.fmt.bufPrint(buf, "{s}\\zigproxy.exe", .{std.fs.path.dirname(self).?});
     }
 
     /// Waits up to 10 s for the run's rule to be in place.
     fn rule(r: *const Run, io: Io) !firewall.Rule {
         for (0..50) |_| {
-            const rules = try firewall.list(testing.allocator, io);
-            defer testing.allocator.free(rules);
-            for (rules) |x| if (x.port == r.port) return x;
+            const found = try firewall.list(testing.allocator, io);
+            defer testing.allocator.free(found);
+            for (found) |f| if (f.ours and f.rule.port == r.port) return f.rule;
             try io.sleep(.fromMilliseconds(200), .awake);
         }
         return error.NoFirewallRule;
     }
 };
 
-fn netsh(io: Io, args: []const []const u8) bool {
-    var argv: [16][]const u8 = undefined;
-    argv[0..3].* = .{ "netsh.exe", "advfirewall", "firewall" };
-    @memcpy(argv[3..][0..args.len], args);
-    var child = std.process.spawn(io, .{ .argv = argv[0 .. args.len + 3], .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return false;
+fn netsh(io: Io, args: anytype) bool {
+    const argv: [3 + args.len][]const u8 = .{ "netsh.exe", "advfirewall", "firewall" } ++ args;
+    var child = std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return false;
     const term = child.wait(io) catch return false;
     return term == .exited and term.exited == 0;
 }

@@ -42,7 +42,7 @@ const Map = enum {
         return switch (m) {
             .pending => ebpf.createMap(.lru_hash, u64, programs.Origin, entries),
             .origins => ebpf.createMap(.lru_hash, programs.Key, programs.Origin, entries),
-            .flows => ebpf.createMap(.lru_hash, programs.FlowAddress, programs.Origin, 2 * entries),
+            .flows => ebpf.createMap(.lru_hash, programs.FlowAddress, programs.Flow, 2 * entries),
             .settings => ebpf.createMap(.array, u32, programs.Settings, 1),
         };
     }
@@ -215,12 +215,14 @@ fn carry(self: *Interceptor, io: Io, datagrams: *UdpRelay) RunError!void {
             },
         };
         const fa = flowAddress(msg.control) orelse continue;
-        var o: programs.Origin = undefined;
-        if (!ebpf.lookup(self.maps.get(.flows), &fa, &o)) continue; // not a flow, or forgotten
+        var flow: programs.Flow = undefined;
+        if (!ebpf.lookup(self.maps.get(.flows), &fa, &flow)) continue; // not a flow, or forgotten
+        const o = flow.origin;
         datagrams.forward(io, msg.from, .{
             .dst = std.mem.readInt(u128, &o.addr, .big),
             .port = std.mem.bigToNative(u16, o.port),
             .pid = o.pid,
+            .holder = flow.socket,
             .exe = exe.of(io, o.pid),
         }, fa, msg.data);
     }

@@ -25,6 +25,10 @@ pub const Origin = struct {
     dst: pattern.Ip,
     port: u16,
     pid: u32 = 0,
+    /// For UDP, who holds the sending endpoint, as far as the platform can
+    /// tell (Linux: the socket; Windows: the process). A new holder of an
+    /// endpoint is decided afresh, and the old one's flows end.
+    holder: u64 = 0,
     /// Full path of the executable; "" if unknown.
     exe: []const u8 = "",
 };

@@ -9,13 +9,15 @@
 //! does not already close: it drops every packet for that port that this
 //! program did not reflect. The rule is removed when interception stops.
 //!
-//! A run that is killed cannot remove its rule, so each rule is named for
-//! the process and port it serves, and every start sweeps away those whose
-//! process no longer listens on their port. Rules of running instances,
-//! and anything not named exactly like ours, are left alone. A name proves
-//! nothing, though: anyone can give a rule one. So every delete also names
-//! what only our rules have (inbound, TCP, the port, this executable), and
-//! netsh removes a rule only if all of it matches.
+//! A run that is killed cannot remove its rule, so every start sweeps away
+//! the leftovers. Each rule has an id of its own (Windows keeps ids
+//! unique, unlike display names) naming the process and port it serves,
+//! and sits in a group of ours. A leftover is one whose process no longer
+//! listens on its port, and it is removed, by id, only if it is in every
+//! other way exactly what this program makes: anything else stays, with a
+//! word on how to remove it by hand. The rules are managed with
+//! PowerShell's NetSecurity cmdlets, whose output, unlike netsh's, reads
+//! the same in every language.
 
 const std = @import("std");
 const Io = std.Io;
@@ -24,201 +26,305 @@ const owners = @import("owners.zig");
 
 const log = std.log.scoped(.windows);
 
+/// Where our rules live; nothing outside it is ever touched.
+pub const group = "zigproxy";
+
 /// One of our rules: the relay port it opens and the process it is for.
 pub const Rule = struct {
     pid: u32,
     port: u16,
+    /// So that an id is never reused, even by a process that gets an old
+    /// one's pid.
+    nonce: u64,
 
     const prefix = "zigproxy-relay-";
-
-    const name_max = prefix.len + 10 + 1 + 5;
 
     /// The rule for this process's relay, added. Null if it could not be
     /// added: interception goes on without it.
     pub fn add(io: Io, relay_port: u16) ?Rule {
-        const r: Rule = .{ .pid = std.os.windows.GetCurrentProcessId(), .port = relay_port };
-        const f = Filter.of(io, r) orelse return null;
-        // Only a process that had our id before us can have left this one.
-        _ = netsh(io, &f.command("delete"));
-        if (!netsh(io, &(f.command("add") ++ .{ "action=allow", "profile=any" }))) {
+        var nonce: [8]u8 = undefined;
+        io.random(&nonce);
+        const r: Rule = .{ .pid = std.os.windows.GetCurrentProcessId(), .port = relay_port, .nonce = @bitCast(nonce) };
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch 0];
+        var script: Script = .{};
+        script.print("New-NetFirewallRule -Name {f} -DisplayName 'zigproxy relay on port {d}' -Group '" ++ group ++ "' " ++
+            "-Description 'Lets connections that zigproxy reflects reach its relay; removed when zigproxy stops.' " ++
+            "-Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort {d} -Program {f} | Out-Null", .{ quoted(r.id().slice()), r.port, r.port, quoted(exe) });
+        if (exe.len == 0 or !script.run(io)) {
             log.warn("could not allow TCP port {d} through Windows Firewall; connections to other machines may time out", .{relay_port});
             return null;
         }
         return r;
     }
 
-    /// Whether no rule of this name is left; if one is, says how to remove
-    /// it by hand. Removes only the rule this program made.
+    /// Removes the rule; if it cannot, says how to by hand.
     pub fn remove(r: Rule, io: Io) bool {
-        const f = Filter.of(io, r) orelse return !r.exists(io);
-        if (netsh(io, &f.command("delete")) or !r.exists(io)) return true;
-        log.warn("left the Windows Firewall rule {f} in place: it could not be removed, or it is not this program's own; " ++
-            "if it is a leftover of zigproxy's, remove it with: netsh advfirewall firewall {f}", .{ r, f });
+        if (removeAll(io, &.{r})) return true;
+        log.warn("could not remove the Windows Firewall rule {s}; remove it with: Remove-NetFirewallRule -Name {s}", .{ r.id().slice(), r.id().slice() });
         return false;
     }
 
-    /// Whether a rule of this name is in place.
+    /// Whether the rule is in place.
     pub fn exists(r: Rule, io: Io) bool {
-        var buf: [name_max + 5]u8 = undefined;
-        return netsh(io, &.{ "show", "rule", std.fmt.bufPrint(&buf, "name={f}", .{r}) catch unreachable });
+        var script: Script = .{};
+        script.print("Get-NetFirewallRule -Name {f} | Out-Null", .{quoted(r.id().slice())});
+        return script.run(io);
     }
 
-    pub fn format(r: Rule, w: *Io.Writer) Io.Writer.Error!void {
-        try w.print(prefix ++ "{d}-{d}", .{ r.pid, r.port });
+    pub const Id = struct {
+        buf: [prefix.len + 10 + 1 + 5 + 1 + 16]u8,
+        len: usize,
+
+        pub fn slice(i: *const Id) []const u8 {
+            return i.buf[0..i.len];
+        }
+    };
+
+    pub fn id(r: Rule) Id {
+        var out: Id = undefined;
+        out.len = (std.fmt.bufPrint(&out.buf, prefix ++ "{d}-{d}-{x:0>16}", .{ r.pid, r.port, r.nonce }) catch unreachable).len;
+        return out;
     }
 
-    /// The rule a name stands for, if it is exactly one of ours.
+    /// The rule an id stands for, if it is exactly one of ours.
     pub fn parse(name: []const u8) ?Rule {
         if (!std.mem.startsWith(u8, name, prefix)) return null;
         var parts = std.mem.splitScalar(u8, name[prefix.len..], '-');
         const r: Rule = .{
             .pid = std.fmt.parseUnsigned(u32, parts.next().?, 10) catch return null,
             .port = std.fmt.parseUnsigned(u16, parts.next() orelse return null, 10) catch return null,
+            .nonce = std.fmt.parseUnsigned(u64, parts.next() orelse return null, 16) catch return null,
         };
-        // One spelling per rule: "...-007-80" or "...-7-80-1" is not ours.
-        var buf: [name_max]u8 = undefined;
-        const canonical = std.fmt.bufPrint(&buf, "{f}", .{r}) catch unreachable;
-        return if (std.mem.eql(u8, canonical, name)) r else null;
+        // One spelling per rule: "...-007-80-…", or a fourth part, is not ours.
+        return if (std.mem.eql(u8, r.id().slice(), name)) r else null;
     }
 };
 
-/// The netsh arguments that pick out a rule of ours and nothing else: its
-/// name, direction, protocol, port and program.
-const Filter = struct {
-    buf: [capacity]u8,
-    /// Where the name, port and program arguments end in `buf`.
-    ends: [3]usize,
+/// A rule in our group, and whether it is in every way what `Rule.add`
+/// makes for this executable.
+pub const Found = struct { rule: Rule, ours: bool };
 
-    const capacity = "name=".len + Rule.name_max + "localport=65535".len + "program=".len + std.fs.max_path_bytes;
-
-    /// Null if this executable's path cannot be had.
-    fn of(io: Io, r: Rule) ?Filter {
-        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch return null];
-        var f: Filter = undefined;
-        var w: Io.Writer = .fixed(&f.buf);
-        w.print("name={f}", .{r}) catch unreachable;
-        f.ends[0] = w.end;
-        w.print("localport={d}", .{r.port}) catch unreachable;
-        f.ends[1] = w.end;
-        w.print("program={s}", .{exe}) catch unreachable;
-        f.ends[2] = w.end;
-        return f;
-    }
-
-    /// `verb rule` and every argument of the filter.
-    fn command(f: *const Filter, verb: []const u8) [7][]const u8 {
-        return .{ verb, "rule", f.buf[0..f.ends[0]], "dir=in", "protocol=TCP", f.buf[f.ends[0]..f.ends[1]], f.buf[f.ends[1]..f.ends[2]] };
-    }
-
-    /// The delete command as typed at a prompt, after "netsh advfirewall firewall".
-    pub fn format(f: *const Filter, w: *Io.Writer) Io.Writer.Error!void {
-        const args = f.command("delete");
-        try w.print("delete rule {s} dir=in protocol=TCP {s} program=\"{s}\"", .{ args[2], args[5], args[6]["program=".len..] });
-    }
-};
-
-/// Every rule of ours in place, running instances' and leftovers alike.
-pub fn list(gpa: Allocator, io: Io) ![]Rule {
-    const shown = try std.process.run(gpa, io, .{
-        .argv = &.{ "netsh.exe", "advfirewall", "firewall", "show", "rule", "name=all", "dir=in" },
-        .create_no_window = true,
-    });
-    defer gpa.free(shown.stdout);
-    defer gpa.free(shown.stderr);
-    if (shown.term != .exited or shown.term.exited != 0) return error.NetshFailed;
-    return parseListing(gpa, shown.stdout);
+/// Every rule in our group with an id like ours: running instances' and
+/// leftovers alike.
+pub fn list(gpa: Allocator, io: Io) ![]Found {
+    var script: Script = .{};
+    // A group with no rules is "not found"; any other error fails.
+    script.print(
+        \\$rules = @(Get-NetFirewallRule -Group '{s}' -ErrorAction SilentlyContinue -ErrorVariable failed)
+        \\if ($failed | Where-Object {{ $_.CategoryInfo.Category -ne 'ObjectNotFound' }}) {{ exit 2 }}
+        \\foreach ($r in $rules) {{
+        \\  $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter; $x = $r | Get-NetFirewallApplicationFilter
+        \\  ($r.Name, $r.Direction, $r.Action, $r.Profile, $p.Protocol, ($p.LocalPort -join ','), ($a.LocalAddress -join ','), ($a.RemoteAddress -join ','), $x.Program) -join '|'
+        \\}}
+    , .{group});
+    const out = try script.output(gpa, io);
+    defer gpa.free(out);
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch 0];
+    return parseListing(gpa, out, exe);
 }
 
-/// The labels netsh prints are translated, but rule names are not: ours
-/// are found as whole words, wherever they stand.
-fn parseListing(gpa: Allocator, listing: []const u8) Allocator.Error![]Rule {
-    var rules: std.ArrayList(Rule) = .empty;
-    errdefer rules.deinit(gpa);
-    var words = std.mem.tokenizeAny(u8, listing, " \t\r\n");
-    while (words.next()) |word| {
-        const r = Rule.parse(word) orelse continue;
-        for (rules.items) |seen| {
-            if (std.meta.eql(seen, r)) break;
-        } else try rules.append(gpa, r);
+/// One `id|direction|action|profile|protocol|local port|local address|
+/// remote address|program` line per rule.
+fn parseListing(gpa: Allocator, listing: []const u8, exe: []const u8) Allocator.Error![]Found {
+    var found: std.ArrayList(Found) = .empty;
+    errdefer found.deinit(gpa);
+    var lines = std.mem.tokenizeAny(u8, listing, "\r\n");
+    lines: while (lines.next()) |line| {
+        var fields: [9][]const u8 = undefined;
+        var it = std.mem.splitScalar(u8, line, '|');
+        for (&fields) |*f| f.* = it.next() orelse continue :lines;
+        if (it.next() != null) continue;
+        const r = Rule.parse(fields[0]) orelse continue;
+        var port_buf: [5]u8 = undefined;
+        const expected = [_][]const u8{ "Inbound", "Allow", "Any", "TCP", std.fmt.bufPrint(&port_buf, "{d}", .{r.port}) catch unreachable, "Any", "Any" };
+        const ours = for (expected, fields[1..8]) |e, f| {
+            if (!std.mem.eql(u8, e, f)) break false;
+        } else exe.len > 0 and std.ascii.eqlIgnoreCase(exe, fields[8]);
+        try found.append(gpa, .{ .rule = r, .ours = ours });
     }
-    return rules.toOwnedSlice(gpa);
+    return found.toOwnedSlice(gpa);
 }
 
 /// Removes the rules left by runs that were killed or crashed: those whose
-/// process no longer listens on their port. Each failure is logged with
-/// how to finish the job by hand.
+/// process no longer listens on their port, and that are exactly ours.
+/// Whatever stays is logged with how to finish the job by hand.
 pub fn sweep(gpa: Allocator, io: Io) void {
-    const rules = list(gpa, io) catch |err| {
+    const found = list(gpa, io) catch |err| {
         log.warn("could not list Windows Firewall rules ({t}), so any left by a run that was killed stay; " ++
-            "they are named " ++ Rule.prefix ++ "<pid>-<port>, and one whose process is gone can be removed with: " ++
-            "netsh advfirewall firewall delete rule name=<name> dir=in protocol=TCP localport=<port> program=<this program>", .{err});
+            "they are in the group '" ++ group ++ "', and one whose process is gone can be removed with: Remove-NetFirewallRule -Name <its name>", .{err});
         return;
     };
-    defer gpa.free(rules);
+    defer gpa.free(found);
     var table: owners.Table = .{ .gpa = gpa };
     defer table.deinit();
-    for (rules) |r| {
+    var gone: std.ArrayList(Rule) = .empty;
+    defer gone.deinit(gpa);
+    for (found) |f| {
+        const r = f.rule;
         const live = table.listening(r.pid, r.port) orelse {
             log.warn("could not read the TCP table, so Windows Firewall rules left by earlier runs stay", .{});
             return;
         };
-        if (!live and r.remove(io)) log.info("removed the Windows Firewall rule {f}, left by a run that did not stop cleanly", .{r});
+        if (live) {
+            if (f.ours and r.pid != std.os.windows.GetCurrentProcessId())
+                log.warn("another run of this program (process {d}) relays on port {d}; two runs at once relay each other's connections", .{ r.pid, r.port });
+        } else if (!f.ours) {
+            log.warn("left the Windows Firewall rule {s} in place: it is not quite as this program makes them; " ++
+                "if it is a leftover of zigproxy's, remove it with: Remove-NetFirewallRule -Name {s}", .{ r.id().slice(), r.id().slice() });
+        } else gone.append(gpa, r) catch return log.warn("out of memory sweeping Windows Firewall rules", .{});
     }
+    if (gone.items.len == 0) return;
+    if (removeAll(io, gone.items)) {
+        for (gone.items) |r| log.info("removed the Windows Firewall rule {s}, left by a run that did not stop cleanly", .{r.id().slice()});
+    } else log.warn("could not remove {d} Windows Firewall rules left by runs that did not stop cleanly; they are in the group '" ++ group ++ "'", .{gone.items.len});
 }
 
-/// Whether `netsh advfirewall firewall <args>` succeeded.
-fn netsh(io: Io, args: []const []const u8) bool {
-    var argv_buf: [12][]const u8 = undefined;
-    const argv = argv_buf[0 .. args.len + 3];
-    argv[0..3].* = .{ "netsh.exe", "advfirewall", "firewall" };
-    @memcpy(argv[3..], args);
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-        .create_no_window = true,
-    }) catch return false;
-    const term = child.wait(io) catch return false;
-    return term == .exited and term.exited == 0;
+/// Removes rules by id, all at once.
+fn removeAll(io: Io, rules: []const Rule) bool {
+    var script: Script = .{};
+    script.print("Remove-NetFirewallRule -Name ", .{});
+    for (rules, 0..) |r, n| script.print("{s}{f}", .{ if (n == 0) "" else ",", quoted(r.id().slice()) });
+    return script.run(io);
 }
 
-test "only names exactly like ours are ours" {
+/// A PowerShell script, handed over encoded, so that no character of it is
+/// ever taken for part of the command line. Any error stops it.
+pub const Script = struct {
+    buf: [capacity]u8 = undefined,
+    len: usize = 0,
+    /// A print did not fit: the script is never run.
+    overflow: bool = false,
+
+    const capacity = 4096;
+    const preamble = "$ErrorActionPreference = 'Stop'\n";
+    const head = [_][]const u8{ "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand" };
+    const encoded_max = std.base64.standard.Encoder.calcSize(2 * (preamble.len + capacity));
+
+    pub fn print(s: *Script, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(s.buf[s.len..], fmt, args) catch {
+            s.overflow = true;
+            return;
+        };
+        s.len += out.len;
+    }
+
+    /// Whether it ran and succeeded.
+    pub fn run(s: *const Script, io: Io) bool {
+        var arg_buf: [encoded_max]u8 = undefined;
+        const encoded = s.encode(&arg_buf) orelse return false;
+        var child = std.process.spawn(io, .{
+            .argv = &(head ++ .{encoded}),
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .create_no_window = true,
+        }) catch return false;
+        const term = child.wait(io) catch return false;
+        return term == .exited and term.exited == 0;
+    }
+
+    /// Its output, if it succeeded.
+    fn output(s: *const Script, gpa: Allocator, io: Io) ![]u8 {
+        var arg_buf: [encoded_max]u8 = undefined;
+        const encoded = s.encode(&arg_buf) orelse return error.ScriptTooLong;
+        const ran = try std.process.run(gpa, io, .{ .argv = &(head ++ .{encoded}), .create_no_window = true });
+        defer gpa.free(ran.stderr);
+        if (ran.term != .exited or ran.term.exited != 0) {
+            gpa.free(ran.stdout);
+            return error.PowerShellFailed;
+        }
+        return ran.stdout;
+    }
+
+    /// Base64 of the UTF-16LE text, after the preamble.
+    fn encode(s: *const Script, out: *[encoded_max]u8) ?[]const u8 {
+        if (s.overflow) return null;
+        var text: [preamble.len + capacity]u8 = undefined;
+        const all = std.fmt.bufPrint(&text, preamble ++ "{s}", .{s.buf[0..s.len]}) catch unreachable;
+        var wide: [text.len]u16 = undefined;
+        const n = std.unicode.wtf8ToWtf16Le(&wide, all) catch return null;
+        for (wide[0..n]) |*c| c.* = std.mem.nativeToLittle(u16, c.*);
+        return std.base64.standard.Encoder.encode(out, std.mem.sliceAsBytes(wide[0..n]));
+    }
+};
+
+/// Text as a single-quoted PowerShell string, whatever is in it.
+fn quoted(text: []const u8) Quoted {
+    return .{ .text = text };
+}
+
+const Quoted = struct {
+    text: []const u8,
+
+    pub fn format(q: Quoted, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeByte('\'');
+        var it = std.unicode.Wtf8View.initUnchecked(q.text).iterator();
+        while (it.nextCodepointSlice()) |c| {
+            // PowerShell takes the curly quotes for ' too; doubling escapes any.
+            const cp = std.unicode.wtf8Decode(c) catch 0;
+            if (cp == '\'' or (cp >= 0x2018 and cp <= 0x201b)) try w.writeAll(c);
+            try w.writeAll(c);
+        }
+        try w.writeByte('\'');
+    }
+};
+
+test "only ids exactly like ours are ours" {
     const t = std.testing;
-    try t.expectEqual(Rule{ .pid = 4242, .port = 24010 }, Rule.parse("zigproxy-relay-4242-24010").?);
+    const r: Rule = .{ .pid = 4242, .port = 24010, .nonce = 0xabc };
+    try t.expectEqualStrings("zigproxy-relay-4242-24010-0000000000000abc", r.id().slice());
+    try t.expectEqual(r, Rule.parse("zigproxy-relay-4242-24010-0000000000000abc").?);
     for ([_][]const u8{
-        "zigproxy-relay-4242",       "zigproxy-relay-4242-24010-1", "zigproxy-relay-04242-24010",
-        "zigproxy-relay-4242-70000", "zigproxy-relay-mine",         "zigproxy-relay--1-2",
-        "Zigproxy-relay-1-2",        "my-zigproxy-relay-1-2",       "zigproxy-relay-+1-2",
+        "zigproxy-relay-4242-24010",
+        "zigproxy-relay-4242-24010-abc",
+        "zigproxy-relay-04242-24010-0000000000000abc",
+        "zigproxy-relay-4242-24010-0000000000000ABC",
+        "zigproxy-relay-4242-24010-0000000000000abc-1",
+        "zigproxy-relay-mine",
+        "Zigproxy-relay-1-2-0000000000000000",
+        "zigproxy-relay-+1-2-0000000000000000",
     }) |name| try t.expectEqual(null, Rule.parse(name));
 }
 
-test "rules are found in a listing whatever its labels say" {
+test "a rule is ours only if it is in every way what we make" {
     const listing =
-        \\
-        \\Nom de la règle:                      zigproxy-relay-10-24010
-        \\----------------------------------------------------------------------
-        \\Activé:                               Oui
-        \\
-        \\Rule Name:                            zigproxy-relay-mine
-        \\Rule Name:                            zigproxy-relay-11-24020
-        \\Rule Name:                            zigproxy-relay-10-24010
+        \\zigproxy-relay-10-24010-0000000000000001|Inbound|Allow|Any|TCP|24010|Any|Any|c:\tools\ZIGPROXY.exe
+        \\zigproxy-relay-11-24011-0000000000000002|Inbound|Block|Any|TCP|24011|Any|Any|C:\Tools\zigproxy.exe
+        \\zigproxy-relay-12-24012-0000000000000003|Inbound|Allow|Any|TCP|24012|Any|10.0.0.0/8|C:\Tools\zigproxy.exe
+        \\zigproxy-relay-13-24013-0000000000000004|Inbound|Allow|Any|TCP|1|Any|Any|C:\Tools\zigproxy.exe
+        \\zigproxy-relay-14-24014-0000000000000005|Inbound|Allow|Any|TCP|24014|Any|Any|C:\Windows\notepad.exe
+        \\zigproxy-relay-15-24015-0000000000000006|Inbound|Allow|Private|TCP|24015|Any|Any|C:\Tools\zigproxy.exe
+        \\zigproxy-relay-mine|Inbound|Allow|Any|TCP|1|Any|Any|C:\Tools\zigproxy.exe
+        \\zigproxy-relay-16-24016-0000000000000007|Inbound|Allow|Any|TCP|24016|Any|Any|C:\Tools\zigproxy.exe|extra
         \\
     ;
-    const rules = try parseListing(std.testing.allocator, listing);
-    defer std.testing.allocator.free(rules);
-    try std.testing.expectEqualSlices(Rule, &.{ .{ .pid = 10, .port = 24010 }, .{ .pid = 11, .port = 24020 } }, rules);
+    const found = try parseListing(std.testing.allocator, listing, "C:\\Tools\\zigproxy.exe");
+    defer std.testing.allocator.free(found);
+    try std.testing.expectEqual(6, found.len);
+    try std.testing.expect(found[0].ours);
+    for (found[1..]) |f| try std.testing.expect(!f.ours);
 }
 
-test "a leftover is removed by everything that makes it ours, not by its name alone" {
-    const io = std.testing.io;
-    const f = Filter.of(io, .{ .pid = 7, .port = 24010 }).?;
-    const args = f.command("delete");
-    try std.testing.expectEqualStrings("name=zigproxy-relay-7-24010", args[2]);
-    try std.testing.expectEqualStrings("localport=24010", args[5]);
-    try std.testing.expect(std.mem.startsWith(u8, args[6], "program=") and args[6].len > "program=".len);
-    var buf: [Filter.capacity + 32]u8 = undefined;
-    const typed = try std.fmt.bufPrint(&buf, "{f}", .{&f});
-    try std.testing.expect(std.mem.startsWith(u8, typed, "delete rule name=zigproxy-relay-7-24010 dir=in protocol=TCP localport=24010 program=\""));
+test "text is quoted for PowerShell whatever it holds" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("'C:\\it''s ‘‘x’’'", try std.fmt.bufPrint(&buf, "{f}", .{quoted("C:\\it's ‘x’")}));
+}
+
+test "a script is handed over as UTF-16LE in base64, any error stopping it" {
+    var s: Script = .{};
+    s.print("exit {d}", .{3});
+    var out: [Script.encoded_max]u8 = undefined;
+    const encoded = s.encode(&out).?;
+    var bytes: [256]u8 align(2) = undefined;
+    const n = try std.base64.standard.Decoder.calcSizeForSlice(encoded);
+    try std.base64.standard.Decoder.decode(bytes[0..n], encoded);
+    var text: [128]u8 = undefined;
+    const len = try std.unicode.utf16LeToUtf8(&text, std.mem.bytesAsSlice(u16, bytes[0..n]));
+    try std.testing.expectEqualStrings(Script.preamble ++ "exit 3", text[0..len]);
+    var long: Script = .{};
+    const too_much: [Script.capacity + 1]u8 = @splat('x');
+    long.print("{s}", .{&too_much});
+    try std.testing.expectEqual(null, long.encode(&out));
 }

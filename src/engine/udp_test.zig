@@ -9,6 +9,7 @@ const testing = std.testing;
 const core = @import("core");
 const mock = @import("mock");
 const Engine = @import("Engine.zig");
+const Relay = @import("Relay.zig");
 /// The test's route is a number, to check that it comes back with replies.
 const UdpRelay = @import("UdpRelay.zig").UdpRelay(u32);
 
@@ -107,8 +108,16 @@ const Harness = struct {
     }
 
     fn sendTo(h: *Harness, app_port: u16, dst: net.IpAddress, payload: []const u8) void {
+        h.sendAs(.{ .pid = 7, .exe = "/usr/bin/dig" }, app_port, dst, payload);
+    }
+
+    const Sender = struct { pid: u32, exe: []const u8 };
+
+    /// From a process of the test's choosing, which holds the endpoint.
+    fn sendAs(h: *Harness, sender: Sender, app_port: u16, dst: net.IpAddress, payload: []const u8) void {
         const app: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = app_port } };
-        h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 7, .exe = "/usr/bin/dig" }, app_port, payload);
+        const origin: Relay.Origin = .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = sender.pid, .holder = sender.pid, .exe = sender.exe };
+        h.relay.forward(h.io, app, origin, app_port, payload);
     }
 
     fn sessions(h: *Harness) usize {
@@ -191,6 +200,29 @@ test "only the destination answers for a flow, directly or through a proxy" {
         h.send(5000, "ping");
         _ = try h.expectReply(0, 5000, "re:ping");
     }
+}
+
+test "an endpoint that changes hands is decided again, and the old holder's flow ends" {
+    var h: Harness = undefined;
+    try h.start(
+        \\{"rules": [{"processes": ["dig"], "protocol": "udp", "localhost": true, "action": "direct"},
+        \\  {"processes": ["nc"], "protocol": "udp", "localhost": true, "action": "block"}]}
+    , .socks5);
+    defer h.stop();
+    const dig: Harness.Sender = .{ .pid = 7, .exe = "/usr/bin/dig" };
+    const nc: Harness.Sender = .{ .pid = 8, .exe = "/usr/bin/nc" };
+    h.sendAs(dig, 5000, h.echo_server.address(), "a");
+    _ = try h.expectReply(0, 5000, "re:a");
+    // The port now belongs to nc, which may not send: its datagram is not
+    // carried by dig's session, and that session ends.
+    h.sendAs(nc, 5000, h.echo_server.address(), "b");
+    try h.waitForSessions(0);
+    try h.expectSilence(1);
+    try testing.expectEqual(@as(u32, 1), h.echo.received.load(.monotonic));
+    // Back to dig (a new socket on the same port): decided and carried anew.
+    h.sendAs(dig, 5000, h.echo_server.address(), "c");
+    _ = try h.expectReply(1, 5000, "re:c");
+    try testing.expectEqual(@as(usize, 1), h.sessions());
 }
 
 const via_socks5 =

@@ -80,14 +80,20 @@ executable only. It is added only once the packet filter is in place and
 removed before the filter goes, so it opens nothing the filter does not
 close; the relay also turns away any peer it has no record of. It is
 removed when interception stops. A run that is killed cannot remove it, so
-each rule is named for its process and port (`zigproxy-relay-<pid>-<port>`),
-and every start removes those whose process no longer listens on that port.
-Running instances' rules, and any rule not named exactly that way, are left
-alone. Since anyone can name a rule, a name only makes a rule a candidate:
-every delete also gives the direction, protocol, port and this executable,
-so `netsh` removes nothing else, and a rule of the user's that shares a
-name is kept. Whatever is left is logged with the `netsh` command that
-removes it. If the rule cannot be added, interception goes on and a
+every start sweeps the leftovers. The rules are managed with PowerShell's
+NetSecurity cmdlets rather than `netsh`: their output reads the same in
+every language, and a rule has an id that Windows keeps unique (`netsh`
+names are display names, which any number of rules may share, and a
+`netsh` delete removes every rule that matches). Each rule sits in the
+group `zigproxy`, with the id `zigproxy-relay-<pid>-<port>-<nonce>`. A
+leftover is a rule in that group whose process no longer listens on its
+port; it is removed by id, and only if it is in every other way exactly
+what this program makes (inbound, allow, every profile and address, TCP,
+that port, this executable). Anything else, including a rule of the
+user's that copies ours but for one detail, stays, and is logged with the
+command that removes it. A live rule of this same executable for another
+process means two runs at once, which relay each other's connections, so
+that is a warning too. If the rule cannot be added, interception goes on and a
 warning says why remote connections may time out.
 
 Each new connection's owner is looked up once, at its SYN. This program's
@@ -127,7 +133,13 @@ the rule that caused it. Explicit direct and block rules, and proxies that
 can carry UDP, are never a fallback.
 
 A flow (an application endpoint and a destination) is decided on its first
-datagram. A blocked flow costs only a slot in a small table, so a busy one
+datagram. An endpoint has a holder too, as far as the platform can tell:
+on Linux the socket, on Windows the process. When the holder changes (a
+port closed and bound again), the new one is decided afresh and the old
+one's flows end, so it neither inherits a verdict nor gets answers meant
+for the old. Windows learns of the change only when its record of the
+port's owner expires, up to ten seconds later, and a socket shared by two
+processes there counts as changing hands whenever the sender changes. A blocked flow costs only a slot in a small table, so a busy one
 is logged once per idle period, not once per datagram. Any other flow gets
 a session, up to `relay.udp_max_sessions` (256); beyond that new flows are
 dropped, never sent some other way. Handing a datagram to the relay only

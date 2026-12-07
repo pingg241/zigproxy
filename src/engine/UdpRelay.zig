@@ -5,7 +5,10 @@
 //! through a SOCKS5 UDP association. Replies go back through the platform,
 //! which delivers them as if from the far end.
 //!
-//! A flow is decided once, on its first datagram. A blocked flow costs a
+//! A flow (its holder, endpoint and destination) is decided once, on its
+//! first datagram; when an endpoint changes holder, the old holder's flows
+//! end, so the new one neither inherits a verdict nor gets an answer meant
+//! for the old. A blocked flow costs a
 //! slot in a small table and nothing more. Any other flow gets a session:
 //! a bounded queue of outgoing datagrams and a task that opens the far side,
 //! then sends what is queued and passes replies back until the flow has been
@@ -84,7 +87,7 @@ pub fn UdpRelay(comptime Route: type) type {
         /// from its packet loop.
         pub fn forward(u: *Self, io: Io, app: net.IpAddress, origin: Relay.Origin, route: Route, payload: []const u8) void {
             if (payload.len > max_datagram) return;
-            const key: Key = .of(app, origin.dst, origin.port);
+            const key: Key = .of(app, origin);
             const now = nowMs(io);
             u.mutex.lockUncancelable(io);
             defer u.mutex.unlock(io);
@@ -93,6 +96,7 @@ pub fn UdpRelay(comptime Route: type) type {
                 return s.queue(u.gpa, io, payload);
             }
             if (u.blocked.has(key, now)) return;
+            u.endOtherHolders(io, key);
 
             const snap = u.engine.acquire();
             const verdict = decide(u.engine, io, snap, origin);
@@ -123,6 +127,17 @@ pub fn UdpRelay(comptime Route: type) type {
             s.queue(u.gpa, io, payload);
         }
 
+        /// With the mutex held: ends the flows of anyone else who held `key`'s
+        /// endpoint. Only on a flow's first datagram, so a busy flow never
+        /// pays for the walk.
+        fn endOtherHolders(u: *Self, io: Io, key: Key) void {
+            var it = u.sessions.valueIterator();
+            while (it.next()) |s| {
+                const k = s.*.key;
+                if (k.holder != key.holder and k.app == key.app and k.app_port == key.app_port) s.*.end(io);
+            }
+        }
+
         const Session = struct {
             key: Key,
             app: net.IpAddress,
@@ -138,6 +153,8 @@ pub fn UdpRelay(comptime Route: type) type {
             port: u16 = 0,
             /// Bumped whenever a datagram is queued; the sending side waits on it.
             queued: std.atomic.Value(u32) = .init(0),
+            /// Set when the endpoint has a new holder: nothing more is carried.
+            ended: std.atomic.Value(bool) = .init(false),
             /// Awake-clock milliseconds of the last datagram either way.
             last_active_ms: std.atomic.Value(i64),
             /// Where replies are received.
@@ -153,6 +170,14 @@ pub fn UdpRelay(comptime Route: type) type {
             /// With the relay's mutex held.
             fn queue(s: *Session, gpa: Allocator, io: Io, payload: []const u8) void {
                 if (!s.outbox.push(gpa, payload)) return log.debug("{f}: send queue full, datagram dropped", .{s.dst});
+                _ = s.queued.fetchAdd(1, .release);
+                io.futexWake(u32, &s.queued.raw, 1);
+            }
+
+            /// Stops the session from carrying anything more; its task then
+            /// finishes it.
+            fn end(s: *Session, io: Io) void {
+                if (s.ended.swap(true, .acq_rel)) return;
                 _ = s.queued.fetchAdd(1, .release);
                 io.futexWake(u32, &s.queued.raw, 1);
             }
@@ -204,7 +229,11 @@ pub fn UdpRelay(comptime Route: type) type {
             race.concurrent(.quiet, pump, .{ u, io, s, up }) catch return busy();
             race.concurrent(.failed, passReplies, .{ u, io, s, up }) catch return busy();
             if (up.control) |c| race.concurrent(.closed, awaitClose, .{ io, c }) catch return busy();
-            if (try race.await() == .closed) log.debug("{f}: the proxy ended the association", .{s.dst});
+            switch (try race.await()) {
+                .closed => log.debug("{f}: the proxy ended the association", .{s.dst}),
+                .quiet => if (s.ended.load(.acquire)) log.debug("{f}: the application's endpoint changed hands", .{s.dst}),
+                .failed => {},
+            }
         }
 
         fn busy() void {
@@ -212,10 +241,10 @@ pub fn UdpRelay(comptime Route: type) type {
         }
 
         /// Sends whatever is queued; returns once the flow has been quiet for the
-        /// idle time.
+        /// idle time, or has ended.
         fn pump(u: *Self, io: Io, s: *Session, up: Upstream) Io.Cancelable!void {
             const idle: Io.Duration = .fromSeconds(s.snap.config.relay.udp_idle_timeout_s);
-            while (true) {
+            while (!s.ended.load(.acquire)) {
                 const seen = s.queued.load(.acquire);
                 u.mutex.lockUncancelable(io);
                 var batch = s.outbox.take();
@@ -256,7 +285,9 @@ pub fn UdpRelay(comptime Route: type) type {
                 s.touch(io);
                 u.mutex.lockUncancelable(io);
                 const route = s.route;
+                const ended = s.ended.load(.acquire);
                 u.mutex.unlock(io);
+                if (ended) return;
                 u.replies.send(io, route, s.app, s.dst, payload);
             }
         }
@@ -281,13 +312,14 @@ pub fn UdpRelay(comptime Route: type) type {
 }
 
 const Key = struct {
+    holder: u64,
     app: pattern.Ip,
     app_port: u16,
     dst: pattern.Ip,
     dst_port: u16,
 
-    fn of(app: net.IpAddress, dst: pattern.Ip, dst_port: u16) Key {
-        return .{ .app = pattern.ipFromAddress(app), .app_port = app.getPort(), .dst = dst, .dst_port = dst_port };
+    fn of(app: net.IpAddress, origin: Relay.Origin) Key {
+        return .{ .holder = origin.holder, .app = pattern.ipFromAddress(app), .app_port = app.getPort(), .dst = origin.dst, .dst_port = origin.port };
     }
 };
 

@@ -197,6 +197,7 @@ fn carry(it: *Interceptor, io: Io, now: i64, p: ip.Packet, seen: Reflector.Seen,
         .dst = std.mem.readInt(u128, &dst.addr, .big),
         .port = dst.port,
         .pid = pid,
+        .holder = pid,
         .exe = known.exe,
     }, .{ .if_idx = addr.data.network.if_idx, .sub_if_idx = addr.data.network.sub_if_idx, .loopback = seen.loopback }, p.payload());
 }

@@ -54,6 +54,15 @@ pub const Key = extern struct {
 /// The address of a UDP flow, as the context stores an IPv4 address.
 pub const FlowAddress = u32;
 
+/// What a flow address stands for: where the datagram was going, and
+/// which socket sent it (so that a socket shared by several processes is
+/// still one holder, and a new socket on the same port is another).
+pub const Flow = extern struct {
+    origin: Origin,
+    /// The sending socket's cookie.
+    socket: u64,
+};
+
 /// What can change while the programs are attached: one map write
 /// switches both programs at once.
 pub const Settings = extern struct {
@@ -66,7 +75,7 @@ pub const Slot = enum {
     pending,
     /// LRU hash: Key -> Origin, until the relay picks it up.
     origins,
-    /// LRU hash: FlowAddress -> Origin, while the flow is in use.
+    /// LRU hash: FlowAddress -> Flow, while the flow is in use.
     flows,
     /// Array of one `Settings`, changed while the programs run.
     settings,
@@ -150,10 +159,15 @@ const loopback4: i32 = @bitCast(std.mem.nativeToBig(u32, 0x7f000001));
 const mapped_word: u32 = std.mem.nativeToBig(u32, 0xffff);
 
 // Stack layout shared by the connect and sendmsg programs.
-const fa_at = -48; // FlowAddress
-const settings_key_at = -40; // u32 0
-const key_at = -32; // u64 socket cookie
-const origin_at = -24; // Origin
+const fa_at = -56; // FlowAddress
+const settings_key_at = -48; // u32 0
+const key_at = -40; // u64 socket cookie
+const origin_at = -32; // Origin; for UDP the start of a Flow
+const flow_words = @sizeOf(Flow) / 4;
+
+comptime {
+    std.debug.assert(@offsetOf(Flow, "origin") == 0 and origin_at + @sizeOf(Flow) == 0);
+}
 
 /// Common head: not the relay itself. Leaves ctx in r6, the destination
 /// port in r8 and the caller's tgid in r9.
@@ -301,7 +315,11 @@ const udp_checks = [_]A.Op{
     A.value(.r2, .udp_port),
     jump(.jeq, .r8, .r2, .allow),
     label(.udp_keep),
-    // The Origin: ::ffff:r7, port r8 (and zero padding), pid r9.
+    // The Flow: ::ffff:r7, port r8 (and zero padding), pid r9, the
+    // socket's cookie.
+    i(.mov(.r1, .r6)),
+    i(.call(.get_socket_cookie)),
+    i(.stx(.double_word, .r10, origin_at + @offsetOf(Flow, "socket"), .r0)),
     i(.mov(.r2, 0)),
     i(.stx(.double_word, .r10, origin_at, .r2)),
     i(.alu(32, .mov, .r2, @as(i32, @bitCast(mapped_word)))),
@@ -313,7 +331,7 @@ const udp_checks = [_]A.Op{
 
 /// The flow's address into the stack at `fa_at`, then on to `.use`; or,
 /// if every place it may take is someone else's, the send is refused.
-/// The address comes from a hash of the Origin, so a flow keeps it while
+/// The address comes from a hash of the Flow, so a flow keeps it while
 /// in use without a second map; a few next places are tried in turn.
 const flow_address = hash ++ probes(8) ++ [_]A.Op{
     jump(.ja, .r0, 0, .refuse),
@@ -334,13 +352,9 @@ const flow_address = hash ++ probes(8) ++ [_]A.Op{
 
 const bpf_noexist = 1;
 
-/// r7 = a 32-bit hash of the Origin on the stack (Knuth's multipliers,
-/// then a murmur-style finish).
-const hash = [_]A.Op{
-    i(.ldx(.word, .r7, .r10, origin_at)),
-    i(.alu(32, .mul, .r7, @as(i32, @bitCast(@as(u32, 2654435761))))),
-} ++ mix(origin_at + 4, 40503) ++ mix(origin_at + 8, 2246822519) ++ mix(origin_at + 12, 3266489917) ++
-    mix(origin_at + 16, 2028178513) ++ mix(origin_at + 20, 374761393) ++ [_]A.Op{
+/// r7 = a 32-bit hash of the Flow on the stack (each word times its own
+/// odd constant, then a murmur-style finish).
+const hash = [_]A.Op{i(.mov(.r7, 0))} ++ mixes() ++ [_]A.Op{
     i(.alu(32, .mov, .r2, .r7)),
     i(.alu(32, .rsh, .r2, 15)),
     i(.alu(32, .xor, .r7, .r2)),
@@ -350,18 +364,22 @@ const hash = [_]A.Op{
     i(.alu(32, .xor, .r7, .r2)),
 };
 
-/// r7 ^= the stack word at `at` times `k`.
-fn mix(comptime at: i16, comptime k: u32) [3]A.Op {
-    return .{
-        i(.ldx(.word, .r2, .r10, at)),
-        i(.alu(32, .mul, .r2, @as(i32, @bitCast(k)))),
+/// r7 ^= each word of the Flow times its constant.
+fn mixes() [3 * flow_words]A.Op {
+    const k = [flow_words]u32{ 2654435761, 40503, 2246822519, 3266489917, 2028178513, 374761393, 668265263, 3432918353 };
+    var ops: [3 * flow_words]A.Op = undefined;
+    for (0..flow_words) |w| ops[3 * w ..][0..3].* = .{
+        i(.ldx(.word, .r2, .r10, origin_at + 4 * @as(i16, @intCast(w)))),
+        i(.alu(32, .mul, .r2, @as(i32, @bitCast(k[w])))),
         i(.alu(32, .xor, .r7, .r2)),
     };
+    return ops;
 }
 
 /// Tries the places hash + 0 .. n-1: a free one is claimed, one already
-/// holding this Origin is used.
+/// holding this Flow is used.
 fn probes(comptime n: usize) [n * probe_len]A.Op {
+    @setEvalBranchQuota(100 * n * probe_len);
     var ops: [n * probe_len]A.Op = undefined;
     for (0..n) |k| ops[k * probe_len ..][0..probe_len].* = probe(@intCast(k));
     return ops;
@@ -369,7 +387,7 @@ fn probes(comptime n: usize) [n * probe_len]A.Op {
 
 const probe_len = probe(0).len;
 
-fn probe(comptime k: i32) [37]A.Op {
+fn probe(comptime k: i32) [13 + 4 * flow_words]A.Op {
     return .{
         // 127.o.x.y with o odd (never 127.0.0.x) and y < 128 (never the
         // loopback broadcast), as the context stores it.
@@ -384,21 +402,26 @@ fn probe(comptime k: i32) [37]A.Op {
         i(.add(.r2, fa_at)),
         i(.call(.map_lookup_elem)),
         jump(.jeq, .r0, 0, .claim),
-        // r4 = whatever differs between that Origin and ours.
+        // r4 = whatever differs between that Flow and ours.
         i(.mov(.r4, 0)),
-    } ++ differs(0) ++ differs(4) ++ differs(8) ++ differs(12) ++ differs(16) ++ differs(20) ++ [_]A.Op{
+    } ++ differs() ++ [_]A.Op{
         jump(.jeq, .r4, 0, .use),
     };
 }
 
-/// r4 |= word `at` of the Origin at r0 ^ the same word of ours.
-fn differs(comptime at: i16) [4]A.Op {
-    return .{
-        i(.ldx(.word, .r3, .r0, at)),
-        i(.ldx(.word, .r5, .r10, origin_at + at)),
-        i(.alu(64, .xor, .r3, .r5)),
-        i(.alu(64, .alu_or, .r4, .r3)),
-    };
+/// r4 |= each word of the Flow at r0 ^ the same word of ours.
+fn differs() [4 * flow_words]A.Op {
+    var ops: [4 * flow_words]A.Op = undefined;
+    for (0..flow_words) |w| {
+        const at = 4 * @as(i16, @intCast(w));
+        ops[4 * w ..][0..4].* = .{
+            i(.ldx(.word, .r3, .r0, at)),
+            i(.ldx(.word, .r5, .r10, origin_at + at)),
+            i(.alu(64, .xor, .r3, .r5)),
+            i(.alu(64, .alu_or, .r4, .r3)),
+        };
+    }
+    return ops;
 }
 
 const udp4 = [_]A.Op{
