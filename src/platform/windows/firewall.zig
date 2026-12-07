@@ -345,10 +345,10 @@ test "a script is handed over as UTF-16LE in base64, any error stopping it" {
     s.print("exit {d}", .{3});
     var out: [Script.encoded_max]u8 = undefined;
     const encoded = s.encode(&out).?;
-    var bytes: [256]u8 align(2) = undefined;
+    var bytes: [1024]u8 align(2) = undefined;
     const n = try std.base64.standard.Decoder.calcSizeForSlice(encoded);
     try std.base64.standard.Decoder.decode(bytes[0..n], encoded);
-    var text: [128]u8 = undefined;
+    var text: [512]u8 = undefined;
     const len = try std.unicode.utf16LeToUtf8(&text, std.mem.bytesAsSlice(u16, bytes[0..n]));
     try std.testing.expectEqualStrings(Script.preamble ++ "exit 3", text[0..len]);
     var long: Script = .{};
