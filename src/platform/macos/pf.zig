@@ -54,8 +54,14 @@ pub fn writeRules(w: *Io.Writer, relay_port: u16, relay_v6: bool, who: Who) Io.W
         .all_but => |uid| std.fmt.bufPrint(&user_buf, "!= {d}", .{uid}) catch unreachable,
         .user => |name| name,
     };
+    // Only what route-to sent here: connections to the host's own addresses
+    // reach lo0 anyway, from every user, the relay included.
+    try w.writeAll("no rdr on lo0 inet proto tcp from any to (self)\n");
     try w.print("rdr pass on lo0 inet proto tcp from any to ! 127.0.0.0/8 -> 127.0.0.1 port {d}\n", .{relay_port});
-    if (relay_v6) try w.print("rdr pass on lo0 inet6 proto tcp from any to ! ::1 -> ::1 port {d}\n", .{relay_port});
+    if (relay_v6) {
+        try w.writeAll("no rdr on lo0 inet6 proto tcp from any to (self)\n");
+        try w.print("rdr pass on lo0 inet6 proto tcp from any to ! ::1 -> ::1 port {d}\n", .{relay_port});
+    }
     try w.print("pass out on ! lo0 route-to (lo0 127.0.0.1) inet proto tcp from any to any user {s} keep state\n", .{user});
     if (relay_v6)
         try w.print("pass out on ! lo0 route-to (lo0 ::1) inet6 proto tcp from any to any user {s} keep state\n", .{user})
@@ -316,12 +322,14 @@ fn evaluates(listing: []const u8, rule: []const u8) bool {
     return false;
 }
 
-test "the rules redirect every user's TCP but the relay's own, and never loopback" {
+test "the rules redirect every user's TCP but the relay's own, and never to the host itself" {
     var buf: [1024]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     try writeRules(&w, 24010, true, .{ .all_but = 0 });
     try std.testing.expectEqualStrings(
+        \\no rdr on lo0 inet proto tcp from any to (self)
         \\rdr pass on lo0 inet proto tcp from any to ! 127.0.0.0/8 -> 127.0.0.1 port 24010
+        \\no rdr on lo0 inet6 proto tcp from any to (self)
         \\rdr pass on lo0 inet6 proto tcp from any to ! ::1 -> ::1 port 24010
         \\pass out on ! lo0 route-to (lo0 127.0.0.1) inet proto tcp from any to any user != 0 keep state
         \\pass out on ! lo0 route-to (lo0 ::1) inet6 proto tcp from any to any user != 0 keep state
@@ -334,6 +342,7 @@ test "without an IPv6 relay, IPv6 TCP is refused, not let past it" {
     var w: Io.Writer = .fixed(&buf);
     try writeRules(&w, 24010, false, .{ .user = "alice" });
     try std.testing.expectEqualStrings(
+        \\no rdr on lo0 inet proto tcp from any to (self)
         \\rdr pass on lo0 inet proto tcp from any to ! 127.0.0.0/8 -> 127.0.0.1 port 24010
         \\pass out on ! lo0 route-to (lo0 127.0.0.1) inet proto tcp from any to any user alice keep state
         \\block return out quick on ! lo0 inet6 proto tcp from any to any user alice

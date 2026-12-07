@@ -8,8 +8,8 @@
 //! A flow (its holder, endpoint and destination) is decided once, on its
 //! first datagram; when an endpoint changes holder, the old holder's flows
 //! end, so the new one neither inherits a verdict nor gets an answer meant
-//! for the old. A blocked flow costs a
-//! slot in a small table and nothing more. Any other flow gets a session:
+//! for the old. A blocked flow, or one whose far side just failed to open,
+//! costs a slot in a small table and nothing more. Any other flow gets a session:
 //! a bounded queue of outgoing datagrams and a task that opens the far side,
 //! then sends what is queued and passes replies back until the flow has been
 //! quiet for the idle time, or the proxy ends the association. `forward`
@@ -31,6 +31,8 @@ const socks5 = proto.socks5;
 const log = std.log.scoped(.udp);
 
 pub const max_datagram = 65535;
+/// How long a flow whose far side could not be opened waits to try again.
+const retry_ms = 2000;
 
 /// A relay whose platform delivers replies by a `Route` of its own: what it
 /// noted about how to reach the application, from its latest datagram.
@@ -288,6 +290,9 @@ pub fn UdpRelay(comptime Route: type) type {
                 const ended = s.ended.load(.acquire);
                 u.mutex.unlock(io);
                 if (ended) return;
+                // A proxy wraps DNS answers, so no sniffer sees them; this
+                // one passed the check above, so learn from it here.
+                if (up.control != null and s.dst.getPort() == 53) u.engine.observeDns(payload);
                 u.replies.send(io, route, s.app, s.dst, payload);
             }
         }
@@ -304,6 +309,9 @@ pub fn UdpRelay(comptime Route: type) type {
         fn finish(u: *Self, io: Io, s: *Session) void {
             u.mutex.lockUncancelable(io);
             _ = u.sessions.remove(s.key);
+            // Its far side could not be opened: rather than try again for
+            // every datagram, drop the flow's for a moment, as if blocked.
+            if (s.port == 0) u.blocked.put(s.key, nowMs(io) + retry_ms);
             u.full = false;
             u.mutex.unlock(io);
             s.destroy(u.gpa, u.engine);
@@ -324,8 +332,9 @@ const Key = struct {
 };
 
 /// Recently blocked flows, so that a busy one is decided and logged once
-/// per idle period rather than once per datagram. A flow that loses its
-/// slot to another is simply decided again.
+/// per idle period rather than once per datagram, and flows whose far side
+/// just failed to open. A flow that loses its slot to another is simply
+/// decided again.
 const Blocked = struct {
     slots: [len]Slot = @splat(.{}),
 

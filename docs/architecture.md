@@ -131,8 +131,10 @@ pf tells sockets apart by user, not process, which sets the limits:
 - The relay's own connections are told apart by its user, so that user's
   connections are never intercepted (run as root: root's are not). The
   scope is a user name or number, and cannot be the relay's own user.
-- Loopback destinations are not intercepted: `rdr` cannot tell the relay's
-  connection to a local proxy from an application's, so it would loop.
+- Connections to the host itself (loopback, or any of its own addresses)
+  are not intercepted: they reach lo0 without route-to, and `rdr` cannot
+  tell the relay's connection to a local proxy from an application's, so
+  it would loop. Only what route-to sent to lo0 is redirected.
 - UDP is not intercepted, and host names are not learned (no DNS
   sniffer yet), so name rules do not match there.
 

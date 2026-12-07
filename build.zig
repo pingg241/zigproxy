@@ -111,6 +111,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .linux },
         .{ .name = "nat", .root = "src/platform/windows/Nat.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "reflector", .root = "src/platform/windows/Reflector.zig", .imports = &.{.{ .name = "core", .module = core }} },
+        .{ .name = "owners", .root = "src/platform/windows/owners.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .windows },
         .{ .name = "firewall", .root = "src/platform/windows/firewall.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "datagrams", .root = "src/platform/windows/udp.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "pf", .root = "src/platform/macos/pf.zig", .imports = &.{} },

@@ -355,4 +355,28 @@ test "a proxy that cannot be reached loses only its own flow" {
     h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 8, .exe = "/usr/bin/nc" }, 5001, "kept");
     _ = try h.expectReply(0, 5001, "re:kept");
     try h.waitForSessions(1);
+    // Nor is the proxy tried again for every datagram.
+    h.send(5000, "again");
+    try testing.expectEqual(1, h.sessions());
+}
+
+test "names in DNS answers carried by a proxy are learned" {
+    var h: Harness = undefined;
+    try h.start(via_socks5, .socks5);
+    defer h.stop();
+    // The proxy hands everything to the echo server, which sends the
+    // "query" back as is: here, an answer for a.test.
+    h.proxy.upstream = h.echo_server.address();
+    h.echo.banner = "";
+    const answer = [_]u8{
+        0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, // a response: 1 question, 1 answer
+        1, 'a', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1, // a.test A IN
+        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9, // A 192.0.2.9
+    };
+    const resolver: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 7 }, .port = 53 } };
+    h.sendTo(5000, resolver, &answer);
+    _ = h.collected.wait(h.io, 0, 5000) orelse return error.NoReply;
+    var name: core.dns.Name = .{};
+    const hint = h.engine.names.get(h.io, pattern.ipFromV4(.{ 192, 0, 2, 9 }), &name) orelse return error.NotLearned;
+    try testing.expectEqualStrings("a.test", hint.name);
 }
