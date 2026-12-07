@@ -432,39 +432,54 @@ test "the firewall rule lasts only while interception runs" {
     try testing.expect(!rule.exists(testing.io));
 }
 
-test "a killed run's firewall rule is swept at the next start, and no other rule" {
+test "a killed run's firewall rule is swept when the program next starts, and no other rule" {
     if (builtin.os.tag != .windows) return error.SkipZigTest; // a Windows Firewall rule
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    const base = sparePort();
 
-    // Two runs of the program itself, with relays of their own; one is
-    // killed, the other keeps running.
-    var killed: Run = try .start(io, tmp.dir, sparePort() + 1);
+    // Two runs of the program, with relays of their own; one is killed,
+    // the other keeps running.
+    var killed: Run = try .start(io, tmp.dir, base + 1);
     defer killed.child.kill(io);
-    var running: Run = try .start(io, tmp.dir, sparePort() + 2);
+    var running: Run = try .start(io, tmp.dir, base + 2);
     defer running.child.kill(io);
     const left = try killed.rule(io);
     const kept = try running.rule(io);
     killed.child.kill(io);
     try testing.expect(left.exists(io));
-    // A rule of the user's that only looks like ours.
-    const mine = "name=zigproxy-relay-mine";
-    try testing.expect(netsh(io, &.{ "add", "rule", mine, "dir=in", "action=allow", "protocol=TCP", "localport=1" }));
-    defer _ = netsh(io, &.{ "delete", "rule", mine });
 
-    var f: Fixture = undefined;
-    try f.start(rules_for_client); // sweeps on the way in
-    const swept = !left.exists(io);
-    const spared = kept.exists(io) and netsh(io, &.{ "show", "rule", mine });
-    f.stop();
-    try testing.expect(swept);
-    try testing.expect(spared);
+    // Rules of the user's: one only named like ours, and one named exactly
+    // as the killed run's process would name a leftover, but for another
+    // program and another purpose.
+    var lookalike_buf: [64]u8 = undefined;
+    const lookalike = try std.fmt.bufPrint(&lookalike_buf, "name=zigproxy-relay-{d}-1", .{left.pid});
+    const users = [_][]const u8{ "name=zigproxy-relay-mine", lookalike };
+    for (users) |name| try testing.expect(netsh(io, &.{ "add", "rule", name, "dir=in", "action=block", "protocol=TCP", "localport=1", "program=C:\\Windows\\System32\\notepad.exe" }));
+    defer for (users) |name| {
+        _ = netsh(io, &.{ "delete", "rule", name });
+    };
 
-    // Once the other run is gone too, the next sweep takes its rule.
+    // The next start sweeps before it adds its own rule.
+    var next: Run = try .start(io, tmp.dir, base + 3);
+    defer next.child.kill(io);
+    const own = try next.rule(io);
+    try testing.expect(!left.exists(io));
+    try testing.expect(kept.exists(io));
+    for (users) |name| try testing.expect(netsh(io, &.{ "show", "rule", name }));
+
+    // Once both are gone too, the start after that takes both their rules.
     running.child.kill(io);
-    firewall.sweep(testing.allocator, io);
+    next.child.kill(io);
+    var last: Run = try .start(io, tmp.dir, base + 4);
+    const found = last.rule(io);
+    last.child.kill(io);
+    const lasts = try found;
+    var name_buf: [64]u8 = undefined;
+    defer _ = netsh(io, &.{ "delete", "rule", std.fmt.bufPrint(&name_buf, "name={f}", .{lasts}) catch unreachable });
     try testing.expect(!kept.exists(io));
+    try testing.expect(!own.exists(io));
 }
 
 const firewall = @import("windows/firewall.zig");

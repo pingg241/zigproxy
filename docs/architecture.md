@@ -83,7 +83,10 @@ removed when interception stops. A run that is killed cannot remove it, so
 each rule is named for its process and port (`zigproxy-relay-<pid>-<port>`),
 and every start removes those whose process no longer listens on that port.
 Running instances' rules, and any rule not named exactly that way, are left
-alone; whatever cannot be removed is logged with the `netsh` command that
+alone. Since anyone can name a rule, a name only makes a rule a candidate:
+every delete also gives the direction, protocol, port and this executable,
+so `netsh` removes nothing else, and a rule of the user's that shares a
+name is kept. Whatever is left is logged with the `netsh` command that
 removes it. If the rule cannot be added, interception goes on and a
 warning says why remote connections may time out.
 
