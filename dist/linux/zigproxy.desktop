@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=zigproxy
+GenericName=Per-app proxy
+GenericName[zh_CN]=按程序分流的代理
+Comment=Choose which programs go through a proxy
+Comment[zh_CN]=选择哪些程序走代理、直连或被阻断
+Exec=zigproxy-app
+Terminal=false
+Categories=Network;
+StartupWMClass=zigproxy

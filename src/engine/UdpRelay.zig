@@ -23,6 +23,8 @@ const core = @import("core");
 const proto = @import("proto");
 const Engine = @import("Engine.zig");
 const Relay = @import("Relay.zig");
+const Monitor = @import("Monitor.zig");
+const stream = @import("stream.zig");
 const dial = @import("dial.zig");
 
 const Config = core.Config;
@@ -101,10 +103,13 @@ pub fn UdpRelay(comptime Route: type) type {
             u.endOtherHolders(io, key);
 
             const snap = u.engine.acquire();
-            const verdict = decide(u.engine, io, snap, origin);
+            var name: core.dns.Name = .{};
+            const seen = decide(u.engine, io, snap, origin, &name);
+            const verdict = seen.decision.verdict;
             const limits = snap.config.relay;
             if (verdict == .block) {
                 u.engine.release(snap);
+                u.engine.monitor.ended(io, seen, false);
                 return u.blocked.put(key, now + @as(i64, limits.udp_idle_timeout_s) * std.time.ms_per_s);
             }
             if (u.sessions.count() >= limits.udp_max_sessions) {
@@ -121,8 +126,10 @@ pub fn UdpRelay(comptime Route: type) type {
                 s.destroy(u.gpa, u.engine);
                 return log.warn("out of memory, dropping a datagram", .{});
             };
+            s.watched = u.engine.monitor.open(io, seen, &s.counters);
             u.tasks.concurrent(io, serve, .{ u, io, s }) catch {
                 _ = u.sessions.remove(key);
+                u.engine.monitor.close(io, s.watched, true);
                 s.destroy(u.gpa, u.engine);
                 return log.warn("too busy, dropping a datagram", .{});
             };
@@ -161,6 +168,9 @@ pub fn UdpRelay(comptime Route: type) type {
             last_active_ms: std.atomic.Value(i64),
             /// Where replies are received.
             buf: *[socks5.max_udp_header + max_datagram]u8,
+            /// Payload bytes carried each way, for the monitor.
+            counters: stream.Counters = .{},
+            watched: Monitor.Handle = .{ .slot = 0, .id = 0 },
 
             fn destroy(s: *Session, gpa: Allocator, engine: *Engine) void {
                 s.outbox.free(gpa);
@@ -257,7 +267,10 @@ pub fn UdpRelay(comptime Route: type) type {
                     try io.futexWaitTimeout(u32, &s.queued.raw, seen, .{ .duration = .{ .raw = idle, .clock = .awake } });
                     continue;
                 }
-                for (batch.items[0..batch.len]) |item| try up.send(io, s.key, item);
+                for (batch.items[0..batch.len]) |item| {
+                    try up.send(io, s.key, item);
+                    _ = s.counters.sent.fetchAdd(item.len - Outbox.room, .monotonic);
+                }
                 s.touch(io);
             }
         }
@@ -293,6 +306,7 @@ pub fn UdpRelay(comptime Route: type) type {
                 // A proxy wraps DNS answers, so no sniffer sees them; this
                 // one passed the check above, so learn from it here.
                 if (up.control != null and s.dst.getPort() == 53) u.engine.observeDns(payload);
+                _ = s.counters.received.fetchAdd(payload.len, .monotonic);
                 u.replies.send(io, route, s.app, s.dst, payload);
             }
         }
@@ -312,8 +326,10 @@ pub fn UdpRelay(comptime Route: type) type {
             // Its far side could not be opened: rather than try again for
             // every datagram, drop the flow's for a moment, as if blocked.
             if (s.port == 0) u.blocked.put(s.key, nowMs(io) + retry_ms);
+            const failed = s.port == 0;
             u.full = false;
             u.mutex.unlock(io);
+            u.engine.monitor.close(io, s.watched, failed);
             s.destroy(u.gpa, u.engine);
         }
     };
@@ -357,9 +373,9 @@ const Blocked = struct {
     }
 };
 
-fn decide(engine: *Engine, io: Io, snap: *Engine.Snapshot, origin: Relay.Origin) Config.Verdict {
-    var name: core.dns.Name = .{};
-    const hint = engine.names.get(io, origin.dst, &name);
+/// The flow's decision, with its host name in `name`.
+fn decide(engine: *Engine, io: Io, snap: *Engine.Snapshot, origin: Relay.Origin, name: *core.dns.Name) Monitor.Info {
+    const hint = engine.names.get(io, origin.dst, name);
     const flow: core.rule.Flow = .{
         .transport = .udp,
         .dst = origin.dst,
@@ -374,7 +390,8 @@ fn decide(engine: *Engine, io: Io, snap: *Engine.Snapshot, origin: Relay.Origin)
         log.warn("{f}. " ++ Config.udp_direct_hint, .{desc})
     else
         log.info("{f}", .{desc});
-    return decision.verdict;
+    snap.count(decision.rule);
+    return .{ .udp = true, .pid = origin.pid, .dst = origin.dst, .port = origin.port, .exe = flow.exeName(), .host = flow.host, .decision = decision };
 }
 
 /// Datagrams on their way out, each copied with room in front for a SOCKS5
