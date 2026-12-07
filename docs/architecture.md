@@ -93,4 +93,6 @@ refused rather than dialed without a deadline.
 Every suite is its own test binary and its own build step (`test-<name>`),
 so one failure never hides another; `ci/run-suites.sh` runs them in
 isolation and each test is bounded by a timeout. The relay suite runs real
-sockets end to end against mock SOCKS5 and HTTP proxies.
+sockets end to end against mock SOCKS5 and HTTP proxies. On Linux,
+`e2e-linux` (root only) adds real interception: a helper process joins a
+private cgroup and connects to mock servers by their own addresses.

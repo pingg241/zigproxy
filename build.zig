@@ -33,8 +33,34 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = platform_imports,
     });
+    // The program: command line, signals, and wiring the layers together.
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", zon_version);
+    const app_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "core", .module = core },
+        .{ .name = "engine", .module = engine },
+        .{ .name = "platform", .module = platform },
+        .{ .name = "options", .module = build_options.createModule() },
+    };
+    const app = b.createModule(.{
+        .root_source_file = b.path("src/app/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = app_imports,
+    });
+    const exe = b.addExecutable(.{ .name = "zigproxy", .root_module = app });
+    b.installArtifact(exe);
+
     // Test doubles: echo server and mock proxies.
     const mock = b.createModule(.{ .root_source_file = b.path("src/testing/mock.zig"), .target = target });
+    // The application in Linux end-to-end tests, and where to find it.
+    const e2e_client = b.addExecutable(.{ .name = "e2e-client", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/testing/e2e_client.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const e2e_options = b.addOptions();
+    e2e_options.addOptionPath("client", e2e_client.getEmittedBin());
 
     // Every suite is its own test binary and its own step, so a crash in one
     // cannot hide the results of the others: `zig build test` runs them all
@@ -55,6 +81,13 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ebpf", .root = "src/platform/linux/ebpf.zig", .imports = &.{}, .os = .linux },
         .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{}, .os = .linux },
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
+        .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
+        .{ .name = "e2e-linux", .root = "src/platform/linux_e2e_test.zig", .imports = &.{
+            .{ .name = "core", .module = core },
+            .{ .name = "engine", .module = engine },
+            .{ .name = "mock", .module = mock },
+            .{ .name = "e2e", .module = e2e_options.createModule() },
+        }, .os = .linux },
     };
     const test_all = b.step("test", "Run every test suite");
     // Compiles everything without running it: the gate for targets this
@@ -77,5 +110,7 @@ pub fn build(b: *std.Build) void {
         test_all.dependOn(&run.step);
         check.dependOn(&t.step);
     }
-    _ = platform;
+    check.dependOn(&exe.step);
 }
+
+const zon_version = @import("build.zig.zon").version;

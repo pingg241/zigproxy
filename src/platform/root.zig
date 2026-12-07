@@ -1,13 +1,49 @@
 //! Interception, per operating system: steer applications' connections to
-//! the relay and answer where each one was going.
+//! the relay, answer where each one was going, and learn host names from
+//! the DNS answers applications receive.
+//!
+//! Every platform's `Interceptor` has the same surface:
+//!   init(io, Options) !Interceptor     deinit(*Interceptor)
+//!   origins(*Interceptor) Relay.Origins
+//!   setLoopback(*Interceptor, bool) !void
+//!   learnNames(io, *Engine) Cancelable!void   (runs until canceled)
 
 const builtin = @import("builtin");
+const std = @import("std");
+const engine = @import("engine");
+
+pub const Options = struct {
+    relay_port: u16,
+    /// Whether the relay listens on ::1 as well as 127.0.0.1.
+    relay_v6: bool,
+    /// Intercept connections to loopback addresses too.
+    loopback: bool = false,
+    /// Which processes to intercept; null for all. Linux: a cgroup v2
+    /// directory, whose processes and their descendants are intercepted.
+    scope: ?[]const u8 = null,
+};
 
 pub const Interceptor = switch (builtin.os.tag) {
     .linux => @import("linux/Interceptor.zig"),
-    else => @compileError("no interceptor for " ++ @tagName(builtin.os.tag) ++ " yet"),
+    else => Unsupported,
+};
+
+/// Keeps the program building on systems whose interceptor is not written
+/// yet; starting one reports that.
+const Unsupported = struct {
+    pub fn init(_: std.Io, _: Options) error{Unsupported}!Unsupported {
+        return error.Unsupported;
+    }
+    pub fn deinit(_: *Unsupported) void {}
+    pub fn origins(_: *Unsupported) engine.Relay.Origins {
+        unreachable;
+    }
+    pub fn setLoopback(_: *Unsupported, _: bool) error{Unsupported}!void {
+        return error.Unsupported;
+    }
+    pub fn learnNames(_: std.Io, _: *engine.Engine) std.Io.Cancelable!void {}
 };
 
 test {
-    @import("std").testing.refAllDecls(@This());
+    std.testing.refAllDecls(@This());
 }

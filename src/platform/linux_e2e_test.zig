@@ -1,0 +1,216 @@
+//! Linux end to end, with real interception: a helper process joins a
+//! private cgroup and connects to mock servers by their real addresses; the
+//! eBPF programs send it to the relay, which routes it by the rules. The
+//! relay and the mocks run in this process, outside the cgroup. Needs root;
+//! skipped otherwise.
+
+const std = @import("std");
+const Io = std.Io;
+const net = Io.net;
+const linux = std.os.linux;
+const testing = std.testing;
+const core = @import("core");
+const engine = @import("engine");
+const mock = @import("mock");
+const client_path = @import("e2e").client;
+const Interceptor = @import("linux/Interceptor.zig");
+
+const Relay = engine.Relay;
+
+/// Holds back origin lookups until `want` connections have been accepted,
+/// so tests can have several connections waiting at once.
+const Gate = struct {
+    inner: Relay.Origins,
+    want: u32 = 1,
+    arrived: std.atomic.Value(u32) = .init(0),
+
+    fn lookup(ptr: *anyopaque, io: Io, peer: net.IpAddress, exe_buf: []u8) ?Relay.Origin {
+        const g: *Gate = @ptrCast(@alignCast(ptr));
+        _ = g.arrived.fetchAdd(1, .acq_rel);
+        io.futexWake(u32, &g.arrived.raw, std.math.maxInt(u32));
+        while (true) {
+            const n = g.arrived.load(.acquire);
+            if (n >= g.want) break;
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+            io.futexWaitTimeout(u32, &g.arrived.raw, n, timeout) catch return null;
+        }
+        return g.inner.lookup(io, peer, exe_buf);
+    }
+};
+
+const Fixture = struct {
+    io: Io,
+    cgroup_buf: [std.fs.max_path_bytes]u8,
+    cgroup: []const u8,
+    engine: *engine.Engine,
+    listener: Relay.Listener,
+    interceptor: Interceptor,
+    gate: Gate,
+    relay: Relay,
+    running: Io.Future(Io.Cancelable!void),
+
+    /// `config` may use `$P` for a mock proxy's port.
+    fn start(f: *Fixture, config_json: []const u8) !void {
+        if (linux.geteuid() != 0) return error.SkipZigTest;
+        const io = testing.io;
+        f.io = io;
+        testing.log_level = .err;
+
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try Interceptor.cgroup2Root(io, &root_buf);
+        f.cgroup = try std.fmt.bufPrint(&f.cgroup_buf, "{s}/zigproxy-e2e-{d}", .{ root, linux.getpid() });
+        Io.Dir.cwd().createDir(io, f.cgroup, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        errdefer Io.Dir.cwd().deleteDir(io, f.cgroup) catch {};
+
+        var diag: core.Config.Diagnostic = .{};
+        const config = core.Config.parse(testing.allocator, config_json, &diag) catch |e| {
+            std.debug.print("{s}\n", .{diag.message()});
+            return e;
+        };
+        f.engine = try .create(testing.allocator, io, config);
+        errdefer f.engine.destroy();
+        f.listener = try Relay.listen(io, 0);
+        errdefer f.listener.deinit(io);
+        f.interceptor = try .init(io, .{
+            .relay_port = f.listener.port(),
+            .relay_v6 = f.listener.v6 != null,
+            .loopback = true,
+            .scope = f.cgroup,
+        });
+        errdefer f.interceptor.deinit();
+        f.gate = .{ .inner = f.interceptor.origins() };
+        f.relay = .{ .engine = f.engine, .origins = .{ .ptr = &f.gate, .lookupFn = Gate.lookup } };
+        f.running = try io.concurrent(Relay.run, .{ &f.relay, io, &f.listener });
+    }
+
+    fn stop(f: *Fixture) void {
+        f.running.cancel(f.io) catch {};
+        f.interceptor.deinit();
+        f.listener.deinit(f.io);
+        f.engine.destroy();
+        Io.Dir.cwd().deleteDir(f.io, f.cgroup) catch {};
+    }
+
+    /// Starts the helper application connecting to `dst`, optionally from `src`.
+    fn spawn(f: *Fixture, dst: net.IpAddress, msg: []const u8, src: ?net.IpAddress) !std.process.Child {
+        var bufs: [4][64]u8 = undefined;
+        var argv: [7][]const u8 = .{ client_path, f.cgroup, ip(&bufs[0], dst), port(&bufs[1], dst), msg, undefined, undefined };
+        var argc: usize = 5;
+        if (src) |s| {
+            argv[5] = ip(&bufs[2], s);
+            argv[6] = port(&bufs[3], s);
+            argc = 7;
+        }
+        return std.process.spawn(f.io, .{ .argv = argv[0..argc], .stdin = .ignore, .stdout = .pipe, .stderr = .inherit });
+    }
+
+    /// Waits for the helper and returns what it received.
+    fn finish(f: *Fixture, child: *std.process.Child, out: []u8) ![]const u8 {
+        var reader = child.stdout.?.reader(f.io, &.{});
+        const n = try reader.interface.readSliceShort(out);
+        const term = try child.wait(f.io);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+        return out[0..n];
+    }
+
+    fn roundTrip(f: *Fixture, dst: net.IpAddress, msg: []const u8, expect: []const u8) !void {
+        var child = try f.spawn(dst, msg, null);
+        var out: [256]u8 = undefined;
+        try testing.expectEqualStrings(expect, try f.finish(&child, &out));
+    }
+};
+
+fn ip(buf: []u8, a: net.IpAddress) []const u8 {
+    const b = a.ip4.bytes;
+    return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch unreachable;
+}
+
+fn port(buf: []u8, a: net.IpAddress) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}", .{a.getPort()}) catch unreachable;
+}
+
+const rules_for_client =
+    \\{"rules": [{"processes": ["e2e-client"], "localhost": true, "action": "direct"}]}
+;
+
+test "an intercepted connection reaches its destination directly" {
+    var echo: mock.Echo = .{ .banner = "hello " };
+    var server: mock.Echo.Running = undefined;
+    try server.start(testing.io, &echo);
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.start(rules_for_client);
+    defer f.stop();
+    try f.roundTrip(server.address(), "world", "hello world");
+}
+
+test "a blocked application gets nothing" {
+    var echo: mock.Echo = .{ .banner = "hello " };
+    var server: mock.Echo.Running = undefined;
+    try server.start(testing.io, &echo);
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.start(
+        \\{"rules": [{"processes": ["e2e-client"], "localhost": true, "action": "block"}]}
+    );
+    defer f.stop();
+    try f.roundTrip(server.address(), "world", "");
+}
+
+test "an intercepted connection goes through a SOCKS5 proxy" {
+    const io = testing.io;
+    var echo: mock.Echo = .{};
+    var server: mock.Echo.Running = undefined;
+    try server.start(io, &echo);
+    defer server.stop();
+    var proxy: mock.Proxy = .{ .kind = .socks5 };
+    var proxy_server: mock.Proxy.Running = undefined;
+    try proxy_server.start(io, &proxy);
+    defer proxy_server.stop();
+
+    var buf: [256]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf,
+        \\{{"proxies": [{{"id": 1, "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
+        \\  "rules": [{{"processes": ["e2e-client"], "localhost": true, "action": "proxy"}}]}}
+    , .{proxy_server.address().getPort()});
+    var f: Fixture = undefined;
+    try f.start(config);
+    defer f.stop();
+    try f.roundTrip(server.address(), "via socks", "via socks");
+    var target: [64]u8 = undefined;
+    var expect: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expect, "127.0.0.1:{d}", .{server.address().getPort()}),
+        proxy.lastTarget(io, &target),
+    );
+}
+
+test "two connections from the same local port on different addresses are kept apart" {
+    const io = testing.io;
+    var one: mock.Echo = .{ .banner = "one:" };
+    var two: mock.Echo = .{ .banner = "two:" };
+    var server_one: mock.Echo.Running = undefined;
+    var server_two: mock.Echo.Running = undefined;
+    try server_one.start(io, &one);
+    defer server_one.stop();
+    try server_two.start(io, &two);
+    defer server_two.stop();
+
+    var f: Fixture = undefined;
+    try f.start(rules_for_client);
+    defer f.stop();
+    // Both connections are accepted before either is looked up.
+    f.gate.want = 2;
+    const local_port = 40000 + @as(u16, @intCast(@mod(linux.getpid(), 20000)));
+    const a: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = local_port } };
+    const b: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = local_port } };
+    var child_a = try f.spawn(server_one.address(), "a", a);
+    var child_b = try f.spawn(server_two.address(), "b", b);
+    var out_a: [64]u8 = undefined;
+    var out_b: [64]u8 = undefined;
+    try testing.expectEqualStrings("one:a", try f.finish(&child_a, &out_a));
+    try testing.expectEqualStrings("two:b", try f.finish(&child_b, &out_b));
+}

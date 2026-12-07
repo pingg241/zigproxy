@@ -11,6 +11,8 @@ const AttachType = linux.BPF.AttachType;
 const engine = @import("engine");
 const ebpf = @import("ebpf.zig");
 const programs = @import("programs.zig");
+const dns_sniffer = @import("dns_sniffer.zig");
+const Options = @import("../root.zig").Options;
 
 const log = std.log.scoped(.linux);
 
@@ -33,18 +35,6 @@ const Hook = enum {
     }
 };
 
-pub const Options = struct {
-    relay_port: u16,
-    /// Whether the relay listens on ::1 (else IPv6 sockets reach it at
-    /// ::ffff:127.0.0.1).
-    relay_v6: bool,
-    /// Redirect connections to loopback addresses too.
-    loopback: bool = false,
-    /// cgroup v2 directory whose processes (and descendants) are
-    /// intercepted; null for the whole system.
-    cgroup: ?[]const u8 = null,
-};
-
 pub const InitError = ebpf.Error || error{ NoCgroup2, CgroupUnavailable };
 
 /// Pending entries live only between connect() and the SYN; origins until
@@ -53,7 +43,7 @@ const map_entries = 16384;
 
 pub fn init(io: Io, options: Options) InitError!Interceptor {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = options.cgroup orelse try cgroup2Root(io, &path_buf);
+    const path = options.scope orelse try cgroup2Root(io, &path_buf);
     const cgroup = openDir(path) orelse {
         log.err("cannot open cgroup {s}", .{path});
         return error.CgroupUnavailable;
@@ -112,6 +102,18 @@ fn load(self: *const Interceptor, hook: Hook) ebpf.Error!linux.fd_t {
     };
 }
 
+/// Learns host names from every DNS answer on the host until canceled.
+/// Without the right to sniff (CAP_NET_RAW), names are not learned: rules
+/// by name never match and proxies are given addresses.
+pub fn learnNames(io: Io, e: *engine.Engine) Io.Cancelable!void {
+    const socket = dns_sniffer.open() catch |err| {
+        log.warn("not learning host names from DNS: {t}", .{err});
+        return;
+    };
+    defer socket.close(io);
+    return dns_sniffer.run(io, socket, e, engine.Engine.observeDns);
+}
+
 /// The relay's view: where did the connection from `peer` mean to go?
 pub fn origins(self: *Interceptor) engine.Relay.Origins {
     return .{ .ptr = self, .lookupFn = lookup };
@@ -146,7 +148,7 @@ fn exePath(io: Io, pid: u32, buf: []u8) []const u8 {
 
 /// Where cgroup v2 is mounted ("/sys/fs/cgroup", or ".../unified" on hybrid
 /// systems), from /proc/self/mountinfo.
-fn cgroup2Root(io: Io, buf: []u8) error{NoCgroup2}![]const u8 {
+pub fn cgroup2Root(io: Io, buf: []u8) error{NoCgroup2}![]const u8 {
     var info_buf: [64 * 1024]u8 = undefined;
     const info = Io.Dir.cwd().readFile(io, "/proc/self/mountinfo", &info_buf) catch return error.NoCgroup2;
     return mountPoint(info, "cgroup2", buf) orelse error.NoCgroup2;

@@ -104,6 +104,13 @@ pub fn usesNames(c: *const Config) bool {
     return false;
 }
 
+/// Whether any rule takes loopback destinations, so they must be intercepted.
+pub fn usesLoopback(c: *const Config) bool {
+    if (!c.enabled) return false;
+    for (c.rules) |r| if (r.enabled and r.localhost) return true;
+    return false;
+}
+
 // ---------------------------------------------------------------- loading ---
 
 /// Explains why `parse` failed.
@@ -161,7 +168,11 @@ pub fn parse(gpa: Allocator, json: []const u8, diag: *Diagnostic) ParseError!Con
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const spec = std.json.parseFromSliceLeaky(Spec, a, json, .{ .ignore_unknown_fields = true }) catch |err| {
+    const spec = std.json.parseFromSliceLeaky(Spec, a, json, .{
+        .ignore_unknown_fields = true,
+        // The configuration outlives the text it was read from.
+        .allocate = .alloc_always,
+    }) catch |err| {
         diag.set("invalid JSON: {t}", .{err});
         return error.InvalidConfig;
     };
@@ -361,6 +372,18 @@ test "invalid configurations explain themselves" {
             return e;
         };
     }
+}
+
+test "the configuration does not borrow from its text" {
+    const json = try testing.allocator.dupe(u8, sample);
+    var diag: Diagnostic = .{};
+    var c = try parse(testing.allocator, json, &diag);
+    defer c.deinit();
+    @memset(json, 'x');
+    testing.allocator.free(json);
+    try testing.expectEqualStrings("proxy.lan", c.proxies[1].hops[0].host);
+    try testing.expectEqualStrings("curl", c.rules[1].processes[0]);
+    try testing.expect(!c.usesLoopback());
 }
 
 test "disabled configuration sends everything direct" {
