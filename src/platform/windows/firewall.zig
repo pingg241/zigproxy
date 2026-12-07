@@ -113,6 +113,8 @@ pub fn list(gpa: Allocator, io: Io, exe: []const u8) ![]Found {
     // removing can fail to be read for a moment: it is read again, and
     // passed over once asking for it says it is not found. Any other
     // error, or one that lasts, fails.
+    // The errors passed over still mark the script failed (`$?`), so it
+    // ends with an explicit success.
     script.print(
         \\$rules = @(Get-NetFirewallRule -Group '{s}' -ErrorAction SilentlyContinue -ErrorVariable failed)
         \\if ($failed | Where-Object {{ $_.CategoryInfo.Category -ne 'ObjectNotFound' }}) {{ [Console]::Error.WriteLine($failed -join '; '); exit 2 }}
@@ -130,6 +132,7 @@ pub fn list(gpa: Allocator, io: Io, exe: []const u8) ![]Found {
         \\  if (-not $read) {{ continue }}
         \\  ($r.Name, $r.Direction, $r.Action, $r.Profile, $p.Protocol, ($p.LocalPort -join ','), ($a.LocalAddress -join ','), ($a.RemoteAddress -join ','), $x.Program) -join '|'
         \\}}
+        \\exit 0
     , .{group});
     const out = try script.output(gpa, io);
     defer gpa.free(out);
