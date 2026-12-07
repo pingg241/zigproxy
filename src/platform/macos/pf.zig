@@ -9,15 +9,16 @@
 //!
 //! Unlike the other platforms' interception, pf's rules outlive the
 //! process. So one run at a time holds a claim: a locked file that also
-//! keeps its pf token. A run that was killed loses the lock with its
-//! process, and the next run clears its rules and releases its token
-//! before it loads its own.
+//! keeps the pf tokens not yet released, its own among them. A run that
+//! was killed, or could not clean up, loses the lock with its process, and
+//! the next run clears the anchor and releases what is owed before it loads
+//! its own rules; it refuses to start if the anchor cannot be cleared.
 //!
 //! pf tells sockets apart by their owner's user, not by process. So the
 //! relay's own connections are told from the rest by user: every user's
 //! are intercepted but the relay's own, or only those of one user (the
-//! scope). Loopback destinations are never intercepted: `rdr` cannot tell
-//! the relay's own loopback connections (to a local proxy, say) from an
+//! scope). Connections to the host itself are never intercepted: `rdr`
+//! cannot tell the relay's own (to a local proxy, say) from an
 //! application's, so they would loop.
 
 const std = @import("std");
@@ -73,9 +74,8 @@ pub fn writeRules(w: *Io.Writer, relay_port: u16, relay_v6: bool, who: Who) Io.W
 /// where connections were going.
 pub const Pf = struct {
     dev: Io.File,
+    /// Owes, among others, pf's reference for our enabling it.
     claim: Claim,
-    /// pf's reference for our enabling it, released at the end.
-    token: Token,
 
     pub const Error = Claim.Error || error{ PfUnavailable, PfRefused, AnchorsUnused };
 
@@ -85,8 +85,7 @@ pub const Pf = struct {
             return error.PfUnavailable;
         };
         errdefer dev.close(io);
-        var leftover: ?Token = null;
-        var claim = Claim.take(io, Claim.path, &leftover) catch |err| {
+        var claim = Claim.take(io, Claim.path) catch |err| {
             switch (err) {
                 error.AlreadyRunning => log.err("another run of zigproxy holds pf ({s})", .{Claim.path}),
                 error.ClaimFailed => log.err("cannot create {s}", .{Claim.path}),
@@ -94,12 +93,10 @@ pub const Pf = struct {
             return err;
         };
         errdefer claim.release(io);
-        // Whatever is in the anchor now was left by a run that was killed.
-        flush(io);
-        if (leftover) |t| {
-            log.info("cleared pf after a run that did not stop cleanly", .{});
-            release(io, t);
-        }
+        // Whatever is in the anchor now was left by a run that was killed,
+        // and redirects to nothing.
+        if (!flush(io)) return error.PfRefused;
+        claim.settle(Pfctl{ .io = io });
         try checkAnchors(io, gpa);
         var rules_buf: [1024]u8 = undefined;
         var w: Io.Writer = .fixed(&rules_buf);
@@ -108,20 +105,20 @@ pub const Pf = struct {
             log.err("pfctl would not load the rules into the anchor " ++ anchor, .{});
             return error.PfRefused;
         }
-        errdefer flush(io);
+        errdefer _ = flush(io);
         const token = enable(io, gpa) orelse {
             log.err("pfctl would not enable pf", .{});
             return error.PfRefused;
         };
-        claim.record(io, token);
-        return .{ .dev = dev, .claim = claim, .token = token };
+        claim.owe(io, token);
+        return .{ .dev = dev, .claim = claim };
     }
 
     /// Takes our rules out and releases our hold on pf; connections it
-    /// redirected are cut.
+    /// redirected are cut. What fails is left for the next run.
     pub fn stop(p: *Pf, io: Io) void {
-        flush(io);
-        release(io, p.token);
+        _ = flush(io);
+        p.claim.settle(Pfctl{ .io = io });
         p.claim.release(io);
         p.dev.close(io);
     }
@@ -175,36 +172,92 @@ pub const Token = struct {
 };
 
 /// One run at a time: an exclusive lock on a file, which the system drops
-/// with the process however it ends. The file keeps the run's token, so a
-/// run that finds one there knows the last run did not stop cleanly.
+/// with the process however it ends. The file keeps the tokens owed to pf,
+/// one per line: what a run that ended without cleaning up still holds, or
+/// what releasing failed for. The system empties /var/run when it starts,
+/// as pf forgets its tokens.
 pub const Claim = struct {
     file: Io.File,
+    owed: Owed,
 
     pub const path = "/var/run/zigproxy.pf";
     pub const Error = error{ AlreadyRunning, ClaimFailed };
 
-    /// Takes the claim at `at`; `leftover` is set to the token a run that
-    /// ended without releasing left behind, if any.
-    pub fn take(io: Io, at: []const u8, leftover: *?Token) Error!Claim {
+    pub const Owed = struct {
+        tokens: [max]Token = undefined,
+        len: usize = 0,
+
+        /// More than any run leaves; past it, the oldest is dropped.
+        pub const max = 8;
+
+        pub fn parse(text: []const u8) Owed {
+            var o: Owed = .{};
+            var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+            while (words.next()) |w| if (Token.of(w)) |t| o.add(t);
+            return o;
+        }
+
+        pub fn add(o: *Owed, t: Token) void {
+            if (o.len == max) {
+                std.mem.copyForwards(Token, o.tokens[0 .. max - 1], o.tokens[1..]);
+                o.len -= 1;
+            }
+            o.tokens[o.len] = t;
+            o.len += 1;
+        }
+
+        pub fn slice(o: *const Owed) []const Token {
+            return o.tokens[0..o.len];
+        }
+    };
+
+    /// Takes the claim at `at`, with what earlier runs left owed.
+    pub fn take(io: Io, at: []const u8) Error!Claim {
         const file = Io.Dir.createFileAbsolute(io, at, .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err|
             return if (err == error.WouldBlock) error.AlreadyRunning else error.ClaimFailed;
-        var buf: [20]u8 = undefined;
+        var buf: [Owed.max * 21]u8 = undefined;
         const n = file.readPositionalAll(io, &buf, 0) catch 0;
-        leftover.* = Token.of(buf[0..n]);
-        return .{ .file = file };
+        return .{ .file = file, .owed = .parse(buf[0..n]) };
     }
 
-    /// Keeps `token` (or nothing) in the file.
-    pub fn record(c: Claim, io: Io, token: ?Token) void {
-        c.file.setLength(io, 0) catch {};
-        if (token) |t| c.file.writePositionalAll(io, t.slice(), 0) catch
-            log.warn("could not note pf's token in {s}; if this run is killed, release it with: pfctl -X {s}", .{ path, t.slice() });
+    /// Notes `token` as owed, in the file at once: a run killed from now on
+    /// leaves it for the next.
+    pub fn owe(c: *Claim, io: Io, token: Token) void {
+        c.owed.add(token);
+        c.save(io) catch log.warn("could not note pf's token in {s}; if this run is killed, release it with: pfctl -X {s}", .{ path, token.slice() });
     }
 
-    /// A clean end: nothing left behind, and the lock let go.
-    pub fn release(c: Claim, io: Io) void {
-        c.record(io, null);
+    /// Releases every token owed by way of `pf` (with a `release(Token)
+    /// bool`); those that fail stay owed.
+    pub fn settle(c: *Claim, pf: anytype) void {
+        var kept: Owed = .{};
+        for (c.owed.slice()) |t| if (!pf.release(t)) kept.add(t);
+        c.owed = kept;
+    }
+
+    /// Writes what is still owed and lets go of the lock.
+    pub fn release(c: *Claim, io: Io) void {
+        c.save(io) catch log.warn("could not update {s}", .{path});
         c.file.close(io);
+    }
+
+    fn save(c: *const Claim, io: Io) !void {
+        var buf: [Owed.max * 21]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        for (c.owed.slice()) |t| w.print("{s}\n", .{t.slice()}) catch unreachable;
+        try c.file.setLength(io, 0);
+        try c.file.writePositionalAll(io, w.buffered(), 0);
+    }
+};
+
+/// pf as `pfctl` changes it.
+const Pfctl = struct {
+    io: Io,
+
+    pub fn release(p: Pfctl, t: Token) bool {
+        if (pfctl(p.io, &.{ "-X", t.slice() }, null)) return true;
+        log.warn("could not release pf (token {s}); the next run tries again, or release it with: pfctl -X {s}", .{ t.slice(), t.slice() });
+        return false;
     }
 };
 
@@ -256,14 +309,11 @@ fn pfctl(io: Io, args: []const []const u8, input: ?[]const u8) bool {
     return term == .exited and term.exited == 0;
 }
 
-fn flush(io: Io) void {
-    if (!pfctl(io, &.{ "-a", anchor, "-F", "all" }, null))
-        log.warn("could not remove the rules in the pf anchor " ++ anchor ++ "; remove them with: pfctl -a " ++ anchor ++ " -F all", .{});
-}
-
-fn release(io: Io, t: Token) void {
-    if (!pfctl(io, &.{ "-X", t.slice() }, null))
-        log.warn("could not release pf (token {s}); release it with: pfctl -X {s}", .{ t.slice(), t.slice() });
+/// Empties the anchor; the next run tries again if this fails.
+fn flush(io: Io) bool {
+    if (pfctl(io, &.{ "-a", anchor, "-F", "all" }, null)) return true;
+    log.err("could not remove the rules in the pf anchor " ++ anchor ++ "; remove them with: pfctl -a " ++ anchor ++ " -F all", .{});
+    return false;
 }
 
 /// Enables pf by reference ("pfctl -E"), giving the token to release.
@@ -380,7 +430,36 @@ test "the anchors count only where the main ruleset names them" {
     try std.testing.expect(!evaluates("", "anchor \"com.apple/*\""));
 }
 
-test "one run holds the claim; the next after a crash finds its token" {
+test "one run holds the claim; the next finds what a crash left owed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const at = try std.fmt.bufPrint(&path_buf, "{s}/claim", .{dir});
+    const all = Fake{ .refuse = "" };
+
+    // A clean run: a second claim is refused while it runs, and the next
+    // after it finds nothing owed.
+    var first = try Claim.take(io, at);
+    try std.testing.expectEqual(0, first.owed.len);
+    first.owe(io, Token.of("42").?);
+    try std.testing.expectError(error.AlreadyRunning, Claim.take(io, at));
+    first.settle(all);
+    first.release(io);
+    var second = try Claim.take(io, at);
+    try std.testing.expectEqual(0, second.owed.len);
+
+    // A run that is killed lets go of the lock but not of its token.
+    second.owe(io, Token.of("13563201473542561079").?);
+    second.file.close(io);
+    var third = try Claim.take(io, at);
+    defer third.release(io);
+    try std.testing.expectEqualStrings("13563201473542561079", third.owed.slice()[0].slice());
+}
+
+test "a token that cannot be released stays owed, and is tried again" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -389,21 +468,39 @@ test "one run holds the claim; the next after a crash finds its token" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const at = try std.fmt.bufPrint(&path_buf, "{s}/claim", .{dir});
 
-    // A clean run: a second claim is refused while it runs, and the next
-    // after it finds nothing to clear.
-    var leftover: ?Token = null;
-    const first = try Claim.take(io, at, &leftover);
-    try std.testing.expectEqual(null, leftover);
-    first.record(io, Token.of("42").?);
-    try std.testing.expectError(error.AlreadyRunning, Claim.take(io, at, &leftover));
-    first.release(io);
-    const second = try Claim.take(io, at, &leftover);
-    try std.testing.expectEqual(null, leftover);
+    var run = try Claim.take(io, at);
+    run.owe(io, Token.of("7").?);
+    run.owe(io, Token.of("8").?);
+    run.settle(Fake{ .refuse = "7" }); // pf would not release 7
+    run.release(io);
 
-    // A run that is killed lets go of the lock but not of its token.
-    second.record(io, Token.of("13563201473542561079").?);
-    second.file.close(io);
-    const third = try Claim.take(io, at, &leftover);
-    defer third.release(io);
-    try std.testing.expectEqualStrings("13563201473542561079", leftover.?.slice());
+    var next = try Claim.take(io, at);
+    try std.testing.expectEqual(1, next.owed.len);
+    try std.testing.expectEqualStrings("7", next.owed.slice()[0].slice());
+    next.settle(Fake{ .refuse = "" });
+    next.release(io);
+    var last = try Claim.take(io, at);
+    defer last.release(io);
+    try std.testing.expectEqual(0, last.owed.len);
 }
+
+test "what is owed is bounded, the oldest going first" {
+    var o: Claim.Owed = .parse("1 2 x 3\n");
+    try std.testing.expectEqual(3, o.len);
+    for (4..12) |n| {
+        var buf: [4]u8 = undefined;
+        o.add(Token.of(try std.fmt.bufPrint(&buf, "{d}", .{n})).?);
+    }
+    try std.testing.expectEqual(Claim.Owed.max, o.len);
+    try std.testing.expectEqualStrings("4", o.slice()[0].slice());
+    try std.testing.expectEqualStrings("11", o.slice()[Claim.Owed.max - 1].slice());
+}
+
+/// pf, as far as releasing tokens goes: every one but `refuse`.
+const Fake = struct {
+    refuse: []const u8,
+
+    pub fn release(f: Fake, t: Token) bool {
+        return !std.mem.eql(u8, t.slice(), f.refuse);
+    }
+};
