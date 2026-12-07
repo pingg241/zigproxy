@@ -93,13 +93,14 @@ fn unprivileged() error{ SkipZigTest, NotPrivileged } {
     return if (options.required) error.NotPrivileged else error.SkipZigTest;
 }
 
-/// A local port number unlikely to be in use, different for each test run.
-fn sparePort() u16 {
+/// The `n`th (0 to 9) of ten local ports unlikely to be in use, different
+/// for each test run, so that tests do not wait out each other's.
+fn sparePort(n: u16) u16 {
     const pid: u32 = switch (builtin.os.tag) {
         .windows => std.os.windows.GetCurrentProcessId(),
         else => @intCast(linux.getpid()),
     };
-    return 40000 + @as(u16, @intCast(pid % 20000));
+    return 40000 + 10 * @as(u16, @intCast(pid % 2000)) + n;
 }
 
 const Fixture = struct {
@@ -327,7 +328,7 @@ test "two connections from the same local port on different addresses are kept a
     defer f.stop();
     // Both connections are accepted before either is looked up.
     f.gate.want = 2;
-    const local_port = sparePort();
+    const local_port = sparePort(0);
     const a: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = local_port } };
     const b: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = local_port } };
     var child_a = try f.spawn(server_one.address(), "a", a);
@@ -451,13 +452,13 @@ test "a killed run's firewall rule is swept when the program next starts, and no
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const base = sparePort();
+    const base = sparePort(1); // and the four after it
 
     // Two runs of the program, with relays of their own; one is killed,
     // the other keeps running.
-    var killed: Run = try .start(io, tmp.dir, base + 1);
+    var killed: Run = try .idle(io, tmp.dir, base + 1);
     defer killed.child.kill(io);
-    var running: Run = try .start(io, tmp.dir, base + 2);
+    var running: Run = try .idle(io, tmp.dir, base + 2);
     defer running.child.kill(io);
     const left = try killed.rule(io);
     const kept = try running.rule(io);
@@ -480,7 +481,7 @@ test "a killed run's firewall rule is swept when the program next starts, and no
     defer _ = blocking.remove(io);
 
     // The next start sweeps before it adds its own rule.
-    var next: Run = try .start(io, tmp.dir, base + 3);
+    var next: Run = try .idle(io, tmp.dir, base + 3);
     defer next.child.kill(io);
     const own = try next.rule(io);
     try testing.expect(!left.exists(io));
@@ -491,7 +492,7 @@ test "a killed run's firewall rule is swept when the program next starts, and no
     // Once both are gone too, the start after that takes both their rules.
     running.child.kill(io);
     next.child.kill(io);
-    var last: Run = try .start(io, tmp.dir, base + 4);
+    var last: Run = try .idle(io, tmp.dir, base + 4);
     const found = last.rule(io);
     last.child.kill(io);
     const lasts = try found;
@@ -501,31 +502,90 @@ test "a killed run's firewall rule is swept when the program next starts, and no
     try testing.expect(blocking.exists(io));
 }
 
+test "a crashed run leaves no connection intercepted" {
+    const io = testing.io;
+    var echo: mock.Echo = .{ .banner = "hello " };
+    var server: mock.Echo.Running = undefined;
+    try server.start(io, &echo);
+    defer server.stop();
+    var scope: Scope = undefined;
+    try scope.create(io);
+    defer scope.destroy(io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var run: Run = try .start(io, tmp.dir, sparePort(6), scope.option(),
+        \\[{"processes": ["e2e-client*"], "localhost": true, "action": "block"}]
+    );
+    defer run.child.kill(io);
+    try untilAnswer(io, &scope, server.address(), ""); // intercepted, and blocked
+    // The rule a crash leaves on Windows is the next start's to sweep (see
+    // above); this test takes its own away.
+    const left = if (builtin.os.tag == .windows) try run.rule(io) else {};
+    defer if (builtin.os.tag == .windows) {
+        _ = left.remove(io);
+    };
+    run.crash(io);
+    try untilAnswer(io, &scope, server.address(), "hello world"); // left alone
+}
+
+/// Waits up to 10 s for the helper, in `scope`, to be answered `expect`
+/// by `dst`.
+fn untilAnswer(io: Io, scope: *const Scope, dst: net.IpAddress, expect: []const u8) !void {
+    var bufs: [2][64]u8 = undefined;
+    const argv = [_][]const u8{ client_path, scope.arg(), ip(&bufs[0], dst), port(&bufs[1], dst), "world" };
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
+        var out: [256]u8 = undefined;
+        var reader = child.stdout.?.reader(io, &.{});
+        const n = reader.interface.readSliceShort(&out) catch 0;
+        _ = child.wait(io) catch {};
+        if (std.mem.eql(u8, out[0..n], expect)) return;
+        try io.sleep(.fromMilliseconds(200), .awake);
+    }
+    return error.NoSuchAnswer;
+}
+
 const firewall = @import("windows/firewall.zig");
 
-/// The program, running from beside this test with a config of its own.
+/// The program, run with a config of its own.
 const Run = struct {
     child: std.process.Child,
     port: u16,
 
-    /// With a scope no process is in: these runs only need their relays
-    /// and rules, and must not relay each other's connections.
-    fn start(io: Io, dir: Io.Dir, relay_port: u16) !Run {
+    /// `rules` is the config's rules array.
+    fn start(io: Io, dir: Io.Dir, relay_port: u16, scope: []const u8, rules: []const u8) !Run {
         var name_buf: [32]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "run-{d}.json", .{relay_port});
-        var json_buf: [96]u8 = undefined;
+        var json_buf: [256]u8 = undefined;
         try dir.writeFile(io, .{ .sub_path = name, .data = try std.fmt.bufPrint(&json_buf,
-            \\{{"relay": {{"tcp_port": {d}, "udp_port": {d}}}}}
-        , .{ relay_port, relay_port + 100 }) });
+            \\{{"relay": {{"tcp_port": {d}, "udp_port": {d}}}, "rules": {s}}}
+        , .{ relay_port, relay_port + 100, rules }) });
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         return .{
-            .child = try std.process.spawn(io, .{ .argv = &.{ try exe(io, &exe_buf), "run", name, "--scope", "nothing-runs-as-this.exe" }, .cwd = .{ .dir = dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit }),
+            .child = try std.process.spawn(io, .{ .argv = &.{ try exe(io, &exe_buf), "run", name, "--scope", scope }, .cwd = .{ .dir = dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit }),
             .port = relay_port,
         };
     }
 
-    /// The program, beside this test.
+    /// For runs that only need their relays and rules: a scope no process
+    /// is in, so that they do not relay each other's connections.
+    fn idle(io: Io, dir: Io.Dir, relay_port: u16) !Run {
+        return start(io, dir, relay_port, "nothing-runs-as-this.exe", "[]");
+    }
+
+    /// Ends the run as a crash would, with no chance to clean up.
+    fn crash(r: *Run, io: Io) void {
+        if (builtin.os.tag == .windows) return r.child.kill(io); // TerminateProcess
+        _ = linux.kill(r.child.id.?, .KILL);
+        _ = r.child.wait(io) catch {};
+    }
+
+    /// The program, by a path that holds from any directory: on Windows
+    /// the copy beside this test, which has WinDivert beside it.
     fn exe(io: Io, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+        if (builtin.os.tag != .windows) return buf[0..try Io.Dir.cwd().realPathFile(io, options.program, buf)];
         var self_buf: [std.fs.max_path_bytes]u8 = undefined;
         const self = self_buf[0..try std.process.executablePath(io, &self_buf)];
         return std.fmt.bufPrint(buf, "{s}\\zigproxy.exe", .{std.fs.path.dirname(self).?});
