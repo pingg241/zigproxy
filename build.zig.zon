@@ -1,0 +1,8 @@
+.{
+    .name = .zigproxy,
+    .version = "0.1.0",
+    .fingerprint = 0xe63d5a464e72e684,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "README.md" },
+}
