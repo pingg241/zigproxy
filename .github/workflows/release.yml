@@ -61,8 +61,8 @@ jobs:
               echo "::error::Tag $tag already exists; refusing to replace it"; exit 1
             fi
             gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-              -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 |
-              jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"' ||
+              -f branch=main -f head_sha="$GITHUB_SHA" -F per_page=20 |
+              jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | map(select(.event == "push" or .event == "workflow_dispatch")) | .[0] | .head_sha == $sha and .conclusion == "success"' ||
               { echo "::error::The latest main CI for this exact commit must pass before publishing"; exit 1; }
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

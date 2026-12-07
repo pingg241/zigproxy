@@ -150,8 +150,9 @@ Release → Run workflow**, select `main` and enter the matching `vX.Y.Z`.
 Leave **Publish** off to build five packages and `SHA256SUMS` without
 changing tags or releases. Turn it on only to ship a new version. Publishing
 requires successful main CI for the exact commit checked out by this run
-and refuses to reuse an existing tag. The Windows package does not bundle
-WinDivert.
+and refuses to reuse an existing tag. If no CI run started after the merge,
+run **CI** on `main` manually before publishing. The Windows package does not
+bundle WinDivert.
 
 To build locally, run `ci/package.sh dist` with Zig 0.17.1. The output
 directory must be empty. Verify the archives with
