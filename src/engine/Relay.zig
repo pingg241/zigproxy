@@ -118,8 +118,8 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict };
 
     var buffer: [proto_head_max]u8 = undefined;
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(config.relay.handshake_timeout_ms), .clock = .awake } };
-    const upstream = dial.dial(io, decision.verdict, flow, timeout, &buffer) catch |err| {
+    const timeout: Io.Duration = .fromMilliseconds(config.relay.handshake_timeout_ms);
+    const upstream = dial.dialWithin(io, timeout, decision.verdict, flow, &buffer) catch |err| {
         if (err == error.Blocked) log.info("{f}", .{desc}) else log.warn("{f}: {t}", .{ desc, err });
         return;
     };

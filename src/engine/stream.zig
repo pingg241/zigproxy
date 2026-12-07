@@ -1,48 +1,12 @@
-//! Socket reads with deadlines, and the byte pump that joins two streams.
+//! The byte pump that joins two streams.
+//!
+//! Timeouts here never depend on a socket operation supporting one: the pump
+//! watches for silence itself and cancels the copies, which every `Io`
+//! implementation must support.
 
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
-
-pub const ReadError = Io.Operation.NetRead.Error || Io.OperateTimeoutError;
-
-/// Reads what is available, at least one byte; 0 means the peer finished sending.
-pub fn readSome(io: Io, stream: net.Stream, buf: []u8, timeout: Io.Timeout) ReadError!usize {
-    var data: [1][]u8 = .{buf};
-    const result = try io.operateTimeout(.{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } }, timeout);
-    return (try result.net_read).data_len;
-}
-
-/// An `Io.Reader` over a stream in which every read must finish by one
-/// deadline: a proxy handshake either completes in time or fails.
-pub const DeadlineReader = struct {
-    io: Io,
-    stream: net.Stream,
-    deadline: Io.Timeout,
-    err: ?ReadError = null,
-    interface: Io.Reader,
-
-    pub fn init(io: Io, stream: net.Stream, buffer: []u8, timeout: Io.Timeout) DeadlineReader {
-        return .{
-            .io = io,
-            .stream = stream,
-            .deadline = timeout.toDeadline(io),
-            .interface = .{ .vtable = &.{ .stream = streamImpl }, .buffer = buffer, .seek = 0, .end = 0 },
-        };
-    }
-
-    fn streamImpl(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
-        const self: *DeadlineReader = @alignCast(@fieldParentPtr("interface", r));
-        const dest = limit.slice(try w.writableSliceGreedy(1));
-        const n = readSome(self.io, self.stream, dest, self.deadline) catch |e| {
-            self.err = e;
-            return error.ReadFailed;
-        };
-        if (n == 0) return error.EndOfStream;
-        w.advance(n);
-        return n;
-    }
-};
 
 /// Writes all of `bytes` to `stream`.
 pub fn writeAll(io: Io, stream: net.Stream, bytes: []const u8) Io.Writer.Error!void {
@@ -60,6 +24,10 @@ pub const Counters = struct {
     fn touch(c: *Counters, io: Io) void {
         c.last_active_ms.store(now(io), .monotonic);
     }
+
+    fn quietFor(c: *const Counters, io: Io) i64 {
+        return now(io) - c.last_active_ms.load(.monotonic);
+    }
 };
 
 fn now(io: Io) i64 {
@@ -67,37 +35,53 @@ fn now(io: Io) i64 {
 }
 
 /// Copies `app` -> `remote` and `remote` -> `app` until both directions end,
-/// passing half-closes through. When neither direction has moved a byte for
-/// `idle`, or either fails, both are torn down.
+/// passing half-closes through. Returns early, canceling both copies, when
+/// either direction fails or neither has moved a byte for `idle`.
 pub fn pump(io: Io, app: net.Stream, remote: net.Stream, idle: Io.Duration, counters: *Counters) void {
+    var live: Live = .{};
     counters.touch(io);
-    var upstream = io.concurrent(copy, .{ io, app, remote, idle, counters, &counters.sent }) catch {
-        abort(io, app, remote); // no concurrency available: nothing sensible to do
-        return;
-    };
-    copy(io, remote, app, idle, counters, &counters.received);
-    upstream.await(io);
+    var up = io.concurrent(copy, .{ io, app, remote, &counters.sent, counters, &live, Live.up }) catch return;
+    defer up.cancel(io);
+    var down = io.concurrent(copy, .{ io, remote, app, &counters.received, counters, &live, Live.down }) catch return;
+    defer down.cancel(io);
+    live.wait(io, counters, idle.toMilliseconds());
 }
 
-fn copy(io: Io, from: net.Stream, to: net.Stream, idle: Io.Duration, c: *Counters, counter: *std.atomic.Value(u64)) void {
+/// Which directions are still copying, as bits a waiter can sleep on.
+const Live = struct {
+    bits: std.atomic.Value(u32) = .init(up | down),
+
+    const up: u32 = 1;
+    const down: u32 = 2;
+
+    fn end(l: *Live, io: Io, mask: u32) void {
+        _ = l.bits.fetchAnd(~mask, .release);
+        io.futexWake(u32, &l.bits.raw, 1);
+    }
+
+    /// Returns once no direction is live, or after `idle_ms` of silence.
+    fn wait(l: *Live, io: Io, c: *const Counters, idle_ms: i64) void {
+        while (true) {
+            const bits = l.bits.load(.acquire);
+            const left = idle_ms - c.quietFor(io);
+            if (bits == 0 or left <= 0) return;
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } };
+            io.futexWaitTimeout(u32, &l.bits.raw, bits, timeout) catch return;
+        }
+    }
+};
+
+fn copy(io: Io, from: net.Stream, to: net.Stream, total: *std.atomic.Value(u64), c: *Counters, live: *Live, mask: u32) void {
     var buf: [32 * 1024]u8 = undefined;
     while (true) {
-        const n = readSome(io, from, &buf, .{ .duration = .{ .raw = idle, .clock = .awake } }) catch |err| switch (err) {
-            // Quiet this way; fine as long as the other direction is busy.
-            error.Timeout => if (now(io) - c.last_active_ms.load(.monotonic) < idle.toMilliseconds()) continue else return abort(io, from, to),
-            else => return abort(io, from, to),
-        };
+        var data: [1][]u8 = .{&buf};
+        const n = from.read(io, &data) catch return live.end(io, Live.up | Live.down);
         if (n == 0) break;
-        writeAll(io, to, buf[0..n]) catch return abort(io, from, to);
-        _ = counter.fetchAdd(n, .monotonic);
+        writeAll(io, to, buf[0..n]) catch return live.end(io, Live.up | Live.down);
+        _ = total.fetchAdd(n, .monotonic);
         c.touch(io);
     }
     // Orderly end of this direction: tell the other side, keep the reverse open.
     to.shutdown(io, .send) catch {};
-}
-
-/// Unblocks both directions so the pump finishes.
-fn abort(io: Io, a: net.Stream, b: net.Stream) void {
-    a.shutdown(io, .both) catch {};
-    b.shutdown(io, .both) catch {};
+    live.end(io, mask);
 }

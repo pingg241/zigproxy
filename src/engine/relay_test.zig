@@ -207,6 +207,25 @@ test "a proxy that never answers is given up on" {
     try testing.expect(waited >= 150 and waited < 5000);
 }
 
+test "an idle connection is closed" {
+    var h: Harness = undefined;
+    try h.start("{\"relay\":{\"tcp_idle_timeout_s\":1}}", "");
+    defer h.stop();
+    const io = h.io;
+    const conn = try h.connect();
+    defer conn.close(io);
+    try @import("stream.zig").writeAll(io, conn, "ping");
+    var buf: [16]u8 = undefined;
+    var data: [1][]u8 = .{&buf};
+    try testing.expectEqual(@as(usize, 4), try conn.read(io, &data));
+    // Nothing more moves, so the relay hangs up after about a second.
+    const started = Io.Clock.awake.now(io);
+    const n = conn.read(io, &data) catch 0;
+    const waited = started.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    try testing.expectEqual(@as(usize, 0), n);
+    try testing.expect(waited >= 800 and waited < 5000);
+}
+
 test "reload switches new connections to the new rules" {
     var h: Harness = undefined;
     try h.start("{\"rules\":[{\"localhost\":true,\"action\":\"block\"}]}", "");
