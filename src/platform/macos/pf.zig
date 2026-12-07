@@ -272,10 +272,32 @@ const Pfctl = struct {
 
     pub fn release(p: Pfctl, t: Token) bool {
         if (pfctl(p.io, &.{ "-X", t.slice() }, null)) return true;
+        // A token pf no longer holds (gone with a restart of pf, say) is
+        // settled too; only pf's own word for it counts.
+        var buf: [16 * 1024]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        if (std.process.run(fba.allocator(), p.io, .{ .argv = &.{ "/sbin/pfctl", "-s", "References" } })) |ran| {
+            if (ran.term == .exited and ran.term.exited == 0 and !holds(ran.stdout, t)) {
+                log.info("pf no longer holds token {s}", .{t.slice()});
+                return true;
+            }
+        } else |_| {}
         log.warn("could not release pf (token {s}); the next run tries again, or release it with: pfctl -X {s}", .{ t.slice(), t.slice() });
         return false;
     }
 };
+
+/// Whether `listing` (of pf's references) has `t` as a number of its own.
+fn holds(listing: []const u8, t: Token) bool {
+    var i: usize = 0;
+    while (i < listing.len) {
+        const start = i;
+        while (i < listing.len and std.ascii.isDigit(listing[i])) i += 1;
+        if (std.mem.eql(u8, listing[start..i], t.slice())) return true;
+        i += @intFromBool(i == start);
+    }
+    return false;
+}
 
 /// `struct pfioc_natlook` of xnu's bsd/net/pfvar.h (not in the SDK).
 const Natlook = extern struct {
@@ -519,6 +541,15 @@ test "what is owed is bounded, and a full or garbled claim is refused, not forgo
     const at = try std.fmt.bufPrint(&path_buf, "{s}/claim", .{dir});
     try std.testing.expectError(error.ClaimUnreadable, Claim.take(io, at));
     try std.testing.expectError(error.ClaimUnreadable, Claim.take(io, at)); // the lock went with it
+}
+
+test "a token counts as held only as a whole number in pf's listing" {
+    const listing = "TOKEN                 TIMESTAMP   PROCESS\n13563201473542561079  1733550000  zigproxy/412\n";
+    try std.testing.expect(holds(listing, Token.of("13563201473542561079").?));
+    try std.testing.expect(!holds(listing, Token.of("1356320147354256107").?));
+    try std.testing.expect(!holds(listing, Token.of("41").?));
+    try std.testing.expect(holds(listing, Token.of("412").?));
+    try std.testing.expect(!holds("", Token.of("7").?));
 }
 
 /// pf, as far as releasing tokens goes: every one but `refuse`.

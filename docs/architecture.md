@@ -126,7 +126,8 @@ run is refused. A run that was killed loses the lock with its process but
 leaves its token there; so does a run whose `pfctl -X` failed. The next
 run clears the anchor (and refuses to start if it cannot) and releases
 what is owed before it loads its own rules; a token that still will not
-release stays owed for the run after. Nothing owed is forgotten: a run
+release, and that pf still lists among its references, stays owed for the
+run after. Nothing owed is forgotten: a run
 refuses to start when the file cannot be read or holds anything but
 tokens, or when, after releasing, no room is left to note its own (eight
 at most), and says which tokens to release by hand. Until then, the dead
