@@ -660,7 +660,7 @@ const Launcher = struct {
     /// Runs a dialog program to the end. Its exit code and what it printed,
     /// or null when it could not run.
     fn dialog(l: *Launcher, argv: [*:null]const ?[*:0]const u8, buf: []u8) ?struct { code: c_int, out: []const u8 } {
-        const answer = l.gpa.dupeZ(u8, l.answer) catch return null;
+        const answer = zdup(l.gpa, l.answer) catch return null;
         defer l.gpa.free(answer);
         const pid = spawn(argv, answer) orelse return null;
         var status: c_int = 0;
@@ -711,22 +711,22 @@ const Launcher = struct {
         var arena_state: std.heap.ArenaAllocator = .init(l.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const exe = std.fmt.allocPrintSentinel(a, "{s}/zigproxy", .{l.dir}, 0) catch return error.Failed;
+        const exe = zprint(a, "{s}/zigproxy", .{l.dir}) catch return error.Failed;
         if (libc.access(exe, libc.X_OK) != 0) return error.NotFound;
-        const token = a.dupeZ(u8, launch.token) catch return error.Failed;
+        const token = zdup(a, launch.token) catch return error.Failed;
         // Only this user (and root) may read the token.
         _ = libc.chmod(token, 0o600);
         const argv = [_:null]?[*:0]const u8{
             "pkexec",
             exe,
             "run",
-            a.dupeZ(u8, launch.config) catch return error.Failed,
+            zdup(a, launch.config) catch return error.Failed,
             "--control",
-            std.fmt.allocPrintSentinel(a, "{d}", .{launch.port}, 0) catch return error.Failed,
+            zprint(a, "{d}", .{launch.port}) catch return error.Failed,
             "--control-token",
             token,
         };
-        const log = a.dupeZ(u8, l.log) catch return error.Failed;
+        const log = zdup(a, l.log) catch return error.Failed;
         l.pid = spawn(&argv, log) orelse return error.Failed;
     }
 
@@ -780,6 +780,20 @@ fn createIC(im: *anyopaque, win: Window, style: c_ulong) ?*anyopaque {
     return XCreateIC(im, input_style, style, client, win, focus, win, @as(?*anyopaque, null));
 }
 
+/// `s` with a terminating zero, for C.
+fn zdup(a: Allocator, s: []const u8) Allocator.Error![:0]u8 {
+    const z = try a.alloc(u8, s.len + 1);
+    @memcpy(z[0..s.len], s);
+    z[s.len] = 0;
+    return z[0..s.len :0];
+}
+
+fn zprint(a: Allocator, comptime f: []const u8, args: anytype) Allocator.Error![:0]u8 {
+    const s = std.fmt.allocPrint(a, f, args) catch return error.OutOfMemory;
+    defer a.free(s);
+    return zdup(a, s);
+}
+
 fn env(name: [*:0]const u8) ?[]const u8 {
     const v = std.mem.span(libc.getenv(name) orelse return null);
     return if (v.len > 0 and v[0] == '/') v else null;
@@ -787,7 +801,7 @@ fn env(name: [*:0]const u8) ?[]const u8 {
 
 /// Makes `path` and the directories above it, giving new ones `mode`.
 fn makePath(gpa: Allocator, path: []const u8, mode: c_uint) void {
-    const z = gpa.dupeZ(u8, path) catch return;
+    const z = zdup(gpa, path) catch return;
     defer gpa.free(z);
     var i: usize = 1;
     while (i < z.len) : (i += 1) {
@@ -817,7 +831,7 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
     makePath(gpa, config_dir, 0o755);
     makePath(gpa, state_dir, 0o700);
     // The control token lives here: no one else may look in.
-    _ = libc.chmod(try arena.dupeZ(u8, state_dir), 0o700);
+    _ = libc.chmod(try zdup(arena, state_dir), 0o700);
 
     var self: [4096]u8 = undefined;
     const n = libc.readlink("/proc/self/exe", &self, self.len);
