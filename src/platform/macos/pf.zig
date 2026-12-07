@@ -12,7 +12,9 @@
 //! keeps the pf tokens not yet released, its own among them. A run that
 //! was killed, or could not clean up, loses the lock with its process, and
 //! the next run clears the anchor and releases what is owed before it loads
-//! its own rules; it refuses to start if the anchor cannot be cleared.
+//! its own rules. It refuses to start if the anchor cannot be cleared, if
+//! the claim cannot be read, or if no room is left in it to note its own
+//! token: nothing owed is ever forgotten.
 //!
 //! pf tells sockets apart by their owner's user, not by process. So the
 //! relay's own connections are told from the rest by user: every user's
@@ -89,6 +91,7 @@ pub const Pf = struct {
             switch (err) {
                 error.AlreadyRunning => log.err("another run of zigproxy holds pf ({s})", .{Claim.path}),
                 error.ClaimFailed => log.err("cannot create {s}", .{Claim.path}),
+                error.ClaimUnreadable => log.err("cannot read {s}; release the pf tokens it lists with pfctl -X <token>, then remove it", .{Claim.path}),
             }
             return err;
         };
@@ -97,6 +100,10 @@ pub const Pf = struct {
         // and redirects to nothing.
         if (!flush(io)) return error.PfRefused;
         claim.settle(Pfctl{ .io = io });
+        if (claim.owed.full()) {
+            log.err("pf still holds {d} tokens that could not be released (listed in {s}); release them with pfctl -X <token>", .{ Claim.Owed.max, Claim.path });
+            return error.PfRefused;
+        }
         try checkAnchors(io, gpa);
         var rules_buf: [1024]u8 = undefined;
         var w: Io.Writer = .fixed(&rules_buf);
@@ -181,29 +188,36 @@ pub const Claim = struct {
     owed: Owed,
 
     pub const path = "/var/run/zigproxy.pf";
-    pub const Error = error{ AlreadyRunning, ClaimFailed };
+    pub const Error = error{ AlreadyRunning, ClaimFailed, ClaimUnreadable };
 
     pub const Owed = struct {
         tokens: [max]Token = undefined,
         len: usize = 0,
 
-        /// More than any run leaves; past it, the oldest is dropped.
+        /// More than any run leaves: one token each, and only when pf
+        /// refuses to take it back. A run that finds it full after
+        /// settling refuses to start rather than forget one.
         pub const max = 8;
+        /// The longest file that can hold `max` tokens.
+        const max_bytes = max * (@as(Token, .{}).buf.len + 1);
 
-        pub fn parse(text: []const u8) Owed {
+        /// The tokens in `text`, or null if anything else is there or
+        /// there are too many: the file is not ours to guess at.
+        pub fn parse(text: []const u8) ?Owed {
             var o: Owed = .{};
             var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
-            while (words.next()) |w| if (Token.of(w)) |t| o.add(t);
+            while (words.next()) |w| o.add(Token.of(w) orelse return null) catch return null;
             return o;
         }
 
-        pub fn add(o: *Owed, t: Token) void {
-            if (o.len == max) {
-                std.mem.copyForwards(Token, o.tokens[0 .. max - 1], o.tokens[1..]);
-                o.len -= 1;
-            }
+        pub fn add(o: *Owed, t: Token) error{Full}!void {
+            if (o.full()) return error.Full;
             o.tokens[o.len] = t;
             o.len += 1;
+        }
+
+        pub fn full(o: *const Owed) bool {
+            return o.len == max;
         }
 
         pub fn slice(o: *const Owed) []const Token {
@@ -215,15 +229,17 @@ pub const Claim = struct {
     pub fn take(io: Io, at: []const u8) Error!Claim {
         const file = Io.Dir.createFileAbsolute(io, at, .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err|
             return if (err == error.WouldBlock) error.AlreadyRunning else error.ClaimFailed;
-        var buf: [Owed.max * 21]u8 = undefined;
-        const n = file.readPositionalAll(io, &buf, 0) catch 0;
-        return .{ .file = file, .owed = .parse(buf[0..n]) };
+        errdefer file.close(io);
+        var buf: [Owed.max_bytes + 1]u8 = undefined;
+        const n = file.readPositionalAll(io, &buf, 0) catch return error.ClaimUnreadable;
+        const owed = (if (n <= Owed.max_bytes) Owed.parse(buf[0..n]) else null) orelse return error.ClaimUnreadable;
+        return .{ .file = file, .owed = owed };
     }
 
     /// Notes `token` as owed, in the file at once: a run killed from now on
-    /// leaves it for the next.
+    /// leaves it for the next. There must be room for it.
     pub fn owe(c: *Claim, io: Io, token: Token) void {
-        c.owed.add(token);
+        c.owed.add(token) catch unreachable;
         c.save(io) catch log.warn("could not note pf's token in {s}; if this run is killed, release it with: pfctl -X {s}", .{ path, token.slice() });
     }
 
@@ -231,7 +247,7 @@ pub const Claim = struct {
     /// bool`); those that fail stay owed.
     pub fn settle(c: *Claim, pf: anytype) void {
         var kept: Owed = .{};
-        for (c.owed.slice()) |t| if (!pf.release(t)) kept.add(t);
+        for (c.owed.slice()) |t| if (!pf.release(t)) kept.add(t) catch unreachable;
         c.owed = kept;
     }
 
@@ -242,7 +258,7 @@ pub const Claim = struct {
     }
 
     fn save(c: *const Claim, io: Io) !void {
-        var buf: [Owed.max * 21]u8 = undefined;
+        var buf: [Owed.max_bytes]u8 = undefined;
         var w: Io.Writer = .fixed(&buf);
         for (c.owed.slice()) |t| w.print("{s}\n", .{t.slice()}) catch unreachable;
         try c.file.setLength(io, 0);
@@ -484,16 +500,25 @@ test "a token that cannot be released stays owed, and is tried again" {
     try std.testing.expectEqual(0, last.owed.len);
 }
 
-test "what is owed is bounded, the oldest going first" {
-    var o: Claim.Owed = .parse("1 2 x 3\n");
+test "what is owed is bounded, and a full or garbled claim is refused, not forgotten" {
+    var o = Claim.Owed.parse("1 2\n3\n").?;
     try std.testing.expectEqual(3, o.len);
-    for (4..12) |n| {
-        var buf: [4]u8 = undefined;
-        o.add(Token.of(try std.fmt.bufPrint(&buf, "{d}", .{n})).?);
-    }
-    try std.testing.expectEqual(Claim.Owed.max, o.len);
-    try std.testing.expectEqualStrings("4", o.slice()[0].slice());
-    try std.testing.expectEqualStrings("11", o.slice()[Claim.Owed.max - 1].slice());
+    while (!o.full()) try o.add(Token.of("9").?);
+    try std.testing.expectError(error.Full, o.add(Token.of("10").?));
+    try std.testing.expectEqualStrings("1", o.slice()[0].slice()); // nothing dropped
+    try std.testing.expectEqual(@as(?Claim.Owed, null), Claim.Owed.parse("1 2 x 3\n"));
+    try std.testing.expectEqual(@as(?Claim.Owed, null), Claim.Owed.parse("1 2 3 4 5 6 7 8 9\n"));
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "claim", .data = "17\nnot a token\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const at = try std.fmt.bufPrint(&path_buf, "{s}/claim", .{dir});
+    try std.testing.expectError(error.ClaimUnreadable, Claim.take(io, at));
+    try std.testing.expectError(error.ClaimUnreadable, Claim.take(io, at)); // the lock went with it
 }
 
 /// pf, as far as releasing tokens goes: every one but `refuse`.

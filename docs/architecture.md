@@ -126,9 +126,12 @@ run is refused. A run that was killed loses the lock with its process but
 leaves its token there; so does a run whose `pfctl -X` failed. The next
 run clears the anchor (and refuses to start if it cannot) and releases
 what is owed before it loads its own rules; a token that still will not
-release stays owed for the run after. Until then, the dead run's rules
-still redirect. /var/run is emptied when the system starts, as pf forgets
-its tokens.
+release stays owed for the run after. Nothing owed is forgotten: a run
+refuses to start when the file cannot be read or holds anything but
+tokens, or when, after releasing, no room is left to note its own (eight
+at most), and says which tokens to release by hand. Until then, the dead
+run's rules still redirect. /var/run is emptied when the system starts,
+as pf forgets its tokens.
 
 pf tells sockets apart by user, not process, which sets the limits:
 
