@@ -56,6 +56,9 @@ pub const Rect = struct {
     }
 };
 
+/// How many fonts there are; `title` is the last.
+pub const font_count = @as(usize, @backingInt(Font.title)) + 1;
+
 pub const Font = enum {
     /// Body text, 13px.
     body,

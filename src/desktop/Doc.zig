@@ -276,11 +276,13 @@ pub fn write(d: *const Doc, w: *Io.Writer) Io.Writer.Error!void {
     if (!std.meta.eql(d.relay, defaults)) {
         try w.writeAll(",\n  \"relay\": {");
         var first = true;
-        inline for (std.meta.fields(Config.Relay)) |f| {
-            if (@field(d.relay, f.name) != @field(defaults, f.name)) {
-                try w.print("{s} \"" ++ f.name ++ "\": {d}", .{ if (first) "" else ",", @field(d.relay, f.name) });
-                first = false;
-            }
+        const names = [_][]const u8{ "tcp_port", "handshake_timeout_ms", "tcp_idle_timeout_s", "udp_idle_timeout_s", "udp_max_sessions" };
+        const now = [_]u32{ d.relay.tcp_port, d.relay.handshake_timeout_ms, d.relay.tcp_idle_timeout_s, d.relay.udp_idle_timeout_s, d.relay.udp_max_sessions };
+        const was = [_]u32{ defaults.tcp_port, defaults.handshake_timeout_ms, defaults.tcp_idle_timeout_s, defaults.udp_idle_timeout_s, defaults.udp_max_sessions };
+        for (names, now, was) |name, v, def| {
+            if (v == def) continue;
+            try w.print("{s} \"{s}\": {d}", .{ if (first) "" else ",", name, v });
+            first = false;
         }
         try w.writeAll(" }");
     }

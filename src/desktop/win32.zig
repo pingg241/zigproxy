@@ -274,7 +274,7 @@ fn rgb(c: ui.Color) DWORD {
 
 // ----------------------------------------------------------------- fonts ---
 
-const font_count = @typeInfo(ui.Font).@"enum".fields.len;
+const font_count = ui.font_count;
 
 fn fontSpec(f: ui.Font) struct { face: [*:0]const u16, size: f32, weight: i32 } {
     const sans = W("Microsoft YaHei UI");
@@ -315,7 +315,7 @@ const Window = struct {
         w.u.scale = w.scale;
         for (&w.fonts, 0..) |*f, i| {
             if (f.*) |old| _ = DeleteObject(old);
-            const spec = fontSpec(@enumFromInt(i));
+            const spec = fontSpec(@fromBackingInt(@intCast(i)));
             const px: i32 = @intFromFloat(@round(spec.size * w.scale));
             f.* = CreateFontW(-px, 0, 0, 0, spec.weight, 0, 0, 0, 1, 0, 0, 5, 0, spec.face);
         }
@@ -326,7 +326,7 @@ const Window = struct {
         if (s.len == 0) return 0;
         var buf: [1024]u16 = undefined;
         const text = widen(s, &buf);
-        if (w.fonts[@intFromEnum(font)]) |f| _ = SelectObject(w.measure_dc, f);
+        if (w.fonts[@backingInt(font)]) |f| _ = SelectObject(w.measure_dc, f);
         var size: SIZE = .{};
         _ = GetTextExtentPoint32W(w.measure_dc, text.ptr, @intCast(text.len), &size);
         return size.cx;
@@ -423,7 +423,7 @@ const Window = struct {
         if (t.text.len == 0) return;
         var buf: [2048]u16 = undefined;
         const text = widen(t.text, &buf);
-        if (w.fonts[@intFromEnum(t.font)]) |f| _ = SelectObject(dc, f);
+        if (w.fonts[@backingInt(t.font)]) |f| _ = SelectObject(dc, f);
         _ = SetTextColor(dc, rgb(t.color));
         var r = toRect(t.r);
         const flags: UINT = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | switch (t.@"align") {

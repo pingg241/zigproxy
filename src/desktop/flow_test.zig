@@ -33,10 +33,10 @@ const Stub = struct {
 
     fn start(ctx: *anyopaque, launch: App.Launch) App.StartError!void {
         const s: *Stub = @ptrCast(@alignCast(ctx));
-        s.launch(launch) catch return error.Failed;
+        s.boot(launch) catch return error.Failed;
     }
 
-    fn launch(s: *Stub, l: App.Launch) !void {
+    fn boot(s: *Stub, l: App.Launch) !void {
         s.config_path = l.config;
         const e = try Engine.create(s.gpa, s.io, try s.loadConfig());
         errdefer e.destroy();

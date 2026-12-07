@@ -622,7 +622,7 @@ fn figures(app: *App, u: *Ui, area: Rect) void {
         };
     }
     const colors = [_]ui.Color{ p.ink, p.proxy, p.direct, p.block, p.ink };
-    const w = @divTrunc(r.w, labels.len);
+    const w = @divTrunc(r.w, @as(i32, labels.len));
     for (labels, values, colors, 0..) |name, value, color, i| {
         var cell = r.takeLeft(if (i + 1 == labels.len) r.w else w);
         if (i > 0) {
@@ -639,7 +639,7 @@ fn tabs(app: *App, u: *Ui, area: Rect) void {
     var r = area.inset(side(u), 0);
     const names = [_][]const u8{ "连接", "规则链", "代理", "设置" };
     for (names, 0..) |name, i| {
-        const page: Page = @enumFromInt(i);
+        const page: Page = @fromBackingInt(@intCast(i));
         const caption = switch (page) {
             .rules => u.fmt("{s}  {d}", .{ name, app.doc.rules.items.len }),
             .proxies => u.fmt("{s}  {d}", .{ name, app.doc.proxies.items.len }),
@@ -709,9 +709,17 @@ fn matchesFilter(app: *const App, f: *const State.Flow) bool {
     if (app.active_only and f.end_ms != 0) return false;
     const q = std.mem.trim(u8, app.filter.slice(), " ");
     if (q.len == 0) return true;
-    return std.ascii.indexOfIgnoreCase(f.exe, q) != null or
-        std.ascii.indexOfIgnoreCase(f.host, q) != null or
-        std.ascii.indexOfIgnoreCase(f.dst, q) != null;
+    return contains(f.exe, q) or contains(f.host, q) or contains(f.dst, q);
+}
+
+/// Whether `hay` contains `needle`, ignoring ASCII case.
+fn contains(hay: []const u8, needle: []const u8) bool {
+    if (needle.len > hay.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i..][0..needle.len], needle)) return true;
+    }
+    return false;
 }
 
 fn flowsPage(app: *App, u: *Ui, area: Rect) void {
@@ -1030,8 +1038,8 @@ fn ruleEditor(app: *App, u: *Ui, area: Rect, i: usize) void {
 
     label(u, &c, "动作");
     const actions = [_][]const u8{ "走代理", "直连", "阻断" };
-    if (u.segmented(c.takeTop(u.px(30)), &actions, @intFromEnum(rule.action))) |k| {
-        rule.action = @enumFromInt(k);
+    if (u.segmented(c.takeTop(u.px(30)), &actions, @backingInt(rule.action))) |k| {
+        rule.action = @fromBackingInt(@intCast(k));
         app.modified = true;
     }
     _ = c.takeTop(u.px(12));
@@ -1205,8 +1213,8 @@ fn proxyEditor(app: *App, u: *Ui, area: Rect, i: usize) void {
 
     label(u, &c, "类型");
     const kinds = [_][]const u8{ "SOCKS5", "HTTP", "代理链" };
-    if (u.segmented(c.takeTop(u.px(30)), &kinds, @intFromEnum(px.type))) |k| {
-        px.type = @enumFromInt(k);
+    if (u.segmented(c.takeTop(u.px(30)), &kinds, @backingInt(px.type))) |k| {
+        px.type = @fromBackingInt(@intCast(k));
         app.modified = true;
     }
     _ = c.takeTop(u.px(12));
@@ -1279,8 +1287,8 @@ fn settingsPage(app: *App, u: *Ui, area: Rect) void {
     {
         var row = settingRow(u, &r, "外观");
         const themes = [_][]const u8{ "跟随系统", "浅色", "深色" };
-        if (u.segmented(row.takeTop(u.px(30)), &themes, @intFromEnum(app.theme))) |k| {
-            app.theme = @enumFromInt(k);
+        if (u.segmented(row.takeTop(u.px(30)), &themes, @backingInt(app.theme))) |k| {
+            app.theme = @fromBackingInt(@intCast(k));
             app.savePrefs();
         }
     }
@@ -1291,8 +1299,8 @@ fn settingsPage(app: *App, u: *Ui, area: Rect) void {
     {
         var row = settingRow(u, &r, "UDP 走不了代理时");
         const opts = [_][]const u8{ "阻断", "直连" };
-        if (u.segmented(row.takeTop(u.px(30)), &opts, @intFromEnum(app.doc.udp_fallback))) |k| {
-            app.doc.udp_fallback = @enumFromInt(k);
+        if (u.segmented(row.takeTop(u.px(30)), &opts, @backingInt(app.doc.udp_fallback))) |k| {
+            app.doc.udp_fallback = @fromBackingInt(@intCast(k));
             app.modified = true;
         }
         u.text(row.takeTop(u.px(26)), "只有单个 SOCKS5 代理能转发 UDP；发给 HTTP 代理或代理链的 UDP 按这里处理。", .small, p.muted, .left);
