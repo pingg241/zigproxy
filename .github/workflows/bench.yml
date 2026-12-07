@@ -48,9 +48,6 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; free -m | head -2;
           else powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Format-List; (Get-CimInstance Win32_OperatingSystem).Caption"; fi
-      - name: Format diff (temporary)
-        if: runner.os == 'Linux'
-        run: zig fmt src/bench && git diff --exit-code
       - name: Build
         shell: bash
         run: zig build check -Doptimize=ReleaseSafe ${WINDIVERT_ARG:-}

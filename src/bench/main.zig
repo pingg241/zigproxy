@@ -463,7 +463,7 @@ const Bulk = struct {
         const bytes = std.mem.readInt(u64, head[1..9], .big);
         var w = conn.writer(io, &.{});
         switch (head[0]) {
-            @intFromEnum(client.Op.upload) => {
+            @backingInt(client.Op.upload) => {
                 var left = bytes;
                 while (left > 0) {
                     const n = readSome(io, conn, buf[0..@intCast(@min(left, buf.len))]);
@@ -472,7 +472,7 @@ const Bulk = struct {
                 }
                 w.interface.writeAll("k") catch return;
             },
-            @intFromEnum(client.Op.download) => {
+            @backingInt(client.Op.download) => {
                 @memset(&buf, 0x96);
                 var left = bytes;
                 while (left > 0) {

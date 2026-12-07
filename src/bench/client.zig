@@ -153,7 +153,7 @@ fn transfer(a: Args, bytes: u64) Error!void {
     const s = try open(a);
     defer s.close();
     var head: [header_len]u8 = undefined;
-    head[0] = @intFromEnum(@as(Op, if (a.workload == .upload) .upload else .download));
+    head[0] = @backingInt(@as(Op, if (a.workload == .upload) .upload else .download));
     std.mem.writeInt(u64, head[1..9], bytes, .big);
     try s.sendAll(&head);
     var buf: [256 * 1024]u8 = undefined;
@@ -428,7 +428,7 @@ fn Common(comptime S: type) type {
     return struct {
         fn sendAll(s: S, bytes: []const u8) error{Transfer}!void {
             var rest = bytes;
-            while (rest.len > 0) rest = rest[s.send(rest) orelse return error.Transfer..];
+            while (rest.len > 0) rest = rest[s.send(rest) orelse return error.Transfer ..];
         }
         fn recvExact(s: S, buf: []u8) error{Transfer}!void {
             var got: usize = 0;
