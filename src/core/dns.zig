@@ -1,11 +1,14 @@
 //! Learning which host name an application resolved to an address, from the
 //! plain DNS answers it receives. Rules can then match `*.example.com`, and a
-//! proxy can be given the name instead of the address.
+//! proxy can be given the name instead of the address. An answer seen on the
+//! wire counts only if it answers a query seen leaving (`Queries`).
 
 const std = @import("std");
 const Io = std.Io;
 const pattern = @import("pattern.zig");
 const Ip = pattern.Ip;
+const Datagram = @import("ip.zig").Datagram;
+const Endpoint = @import("ip.zig").Endpoint;
 
 pub const max_name_len = 253;
 
@@ -111,6 +114,64 @@ fn readName(msg: []const u8, start: usize, out: *Name) ParseError!usize {
 fn skipName(msg: []const u8, at: usize) ParseError!usize {
     var scratch: Name = .{};
     return readName(msg, at, &scratch);
+}
+
+/// Queries seen on their way out, so that only an answer to one of them is
+/// learned from. Anyone can send a datagram from port 53; only someone who
+/// saw the query knows its id, its question and the port it came from. Each
+/// query is remembered as a hash in one of `capacity` slots for `wait_ms`
+/// and answered once; a query that loses its slot, or an answer that
+/// matches nothing, is simply not learned from. Lookups are never touched.
+pub fn Queries(comptime capacity: u16) type {
+    return struct {
+        const Self = @This();
+
+        pub const wait_ms = 10_000;
+
+        mutex: Io.Mutex = .init,
+        slots: [capacity]Slot = @splat(.{}),
+
+        const Slot = struct { tag: u64 = 0, until_ms: i64 = 0 };
+
+        /// Notes `d`, a query on its way to a server.
+        pub fn sent(q: *Self, io: Io, d: Datagram) void {
+            const t = tag(d.payload, false, d.src, d.dst) orelse return;
+            q.mutex.lockUncancelable(io);
+            defer q.mutex.unlock(io);
+            q.slots[t % capacity] = .{ .tag = t, .until_ms = now(io) + wait_ms };
+        }
+
+        /// Whether `d`, from a server, answers a query noted and not yet
+        /// answered; if so, the query is answered.
+        pub fn answers(q: *Self, io: Io, d: Datagram) bool {
+            const t = tag(d.payload, true, d.dst, d.src) orelse return false;
+            q.mutex.lockUncancelable(io);
+            defer q.mutex.unlock(io);
+            const slot = &q.slots[t % capacity];
+            if (slot.tag != t or slot.until_ms <= now(io)) return false;
+            slot.* = .{};
+            return true;
+        }
+
+        /// What a query and its answer have in common: endpoints, id and
+        /// question, as sent. Null if `msg` is not a DNS message of that kind.
+        fn tag(msg: []const u8, response: bool, client: Endpoint, server: Endpoint) ?u64 {
+            if (msg.len < 12 or (msg[2] & 0x80 != 0) != response) return null;
+            var end: usize = 12;
+            for (0..read16(msg, 4)) |_| end = (skipName(msg, end) catch return null) + 4;
+            if (end == 12 or end > msg.len) return null;
+            var h: std.hash.Wyhash = .init(0);
+            std.hash.autoHash(&h, client);
+            std.hash.autoHash(&h, server);
+            h.update(msg[0..2]);
+            h.update(msg[12..end]);
+            return h.final() | 1; // never the empty slot's 0
+        }
+
+        fn now(io: Io) i64 {
+            return Io.Clock.awake.now(io).toMilliseconds();
+        }
+    };
 }
 
 /// Remembers which name each address was looked up by. Within the answer's
@@ -370,4 +431,30 @@ test "a name looked up again and again gets its address back once the other name
         while (at < t + 300) : (at += 30) cache.putAt(io, ip, "a.test", 60, at);
         try expectHint("a.test", true, cache.getAt(io, ip, &name, at));
     }
+}
+
+test "only an answer to a query seen leaving is believed, and only once" {
+    const ip = @import("ip.zig");
+    const Q = Queries(64);
+    var q: Q = .{};
+    const io = testing.io;
+    const client: ip.Endpoint = .{ .addr = ip.mapped_prefix ++ [_]u8{ 10, 0, 0, 2 }, .port = 40000 };
+    const server: ip.Endpoint = .{ .addr = ip.mapped_prefix ++ [_]u8{ 1, 1, 1, 1 }, .port = 53 };
+    var query = sample_response;
+    query[2] = 0x01; // the same message as a query
+    const answer: Datagram = .{ .src = server, .dst = client, .payload = &sample_response };
+
+    try testing.expect(!q.answers(io, answer)); // unasked
+    q.sent(io, .{ .src = client, .dst = server, .payload = query[0..33] });
+    var other_id = sample_response;
+    other_id[1] +%= 1;
+    try testing.expect(!q.answers(io, .{ .src = server, .dst = client, .payload = &other_id }));
+    var other_port = answer;
+    other_port.dst.port += 1;
+    try testing.expect(!q.answers(io, other_port));
+    var other_server = answer;
+    other_server.src.addr[15] = 2;
+    try testing.expect(!q.answers(io, other_server));
+    try testing.expect(q.answers(io, answer));
+    try testing.expect(!q.answers(io, answer)); // already answered
 }

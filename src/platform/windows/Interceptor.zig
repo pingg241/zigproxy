@@ -69,7 +69,7 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     var filter_buf: [128]u8 = undefined;
     const filter = std.fmt.bufPrintSentinel(&filter_buf, "not impostor and ((tcp and (outbound or tcp.DstPort == {d})) or (udp and outbound))", .{options.relay_port}, 0) catch unreachable;
     const divert = try lib.open(filter, .network, 0, .{});
-    const dns = lib.open("udp.SrcPort == 53", .network, 0, .{ .sniff = true, .recv_only = true }) catch |err| dns: {
+    const dns = lib.open("udp.SrcPort == 53 or udp.DstPort == 53", .network, 0, .{ .sniff = true, .recv_only = true }) catch |err| dns: {
         log.warn("not learning host names from DNS: {t}", .{err});
         break :dns null;
     };
@@ -276,7 +276,7 @@ fn sniffLoop(dns: WinDivert.Handle, buf: []u8, e: *engine.Engine) void {
             error.Shutdown => return,
             error.Unexpected => return log.warn("stopped learning host names: WinDivert failed", .{}),
         };
-        if (ip.udpPayload(bytes)) |msg| e.observeDns(msg);
+        e.sniffed(bytes);
     }
 }
 

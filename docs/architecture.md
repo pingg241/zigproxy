@@ -145,6 +145,13 @@ Without an IPv6 relay, IPv6 TCP is refused rather than let around it.
 Names come from DNS answers observed on their way to applications, and
 the address the application connected to always stays the fact.
 
+An answer seen on the wire is believed only if it answers a query seen
+leaving: same id and question, from the server asked, to the port that
+asked, once, within ten seconds. Anyone can send a datagram from port 53;
+only someone who saw the query can answer it, as the resolver itself
+requires. Answers a SOCKS5 proxy carries back are learned in the relay,
+which already takes them only from the destination asked.
+
 - Within the answer's TTL the name is *fresh*: rules can match it, and a
   proxy with `send_domain` is given the name instead of the address.
 - For at least 60 seconds after the answer it is kept as a *hint* only:
@@ -152,7 +159,7 @@ the address the application connected to always stays the fact.
   their TTL (Chromium keeps system lookups a minute, Java 30 seconds), but
   the proxy is given the address.
 - An address that answers for two different names while both are kept (a
-  CDN, shared hosting) has no name until they expire.
+  CDN, shared hosting) has no name until all but one have expired.
 
 With no name (never observed, expired, ambiguous, or resolved over an
 encrypted channel), name rules do not match and address rules still do. A

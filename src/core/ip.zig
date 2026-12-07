@@ -84,13 +84,39 @@ const Layout = struct {
         if (l.len < l.payload) return null;
         return l;
     }
+
+    const Side = enum { src, dst };
+
+    fn addrAt(l: Layout, side: Side) usize {
+        return if (l.v6) (if (side == .src) 8 else 24) else (if (side == .src) 12 else 16);
+    }
+
+    fn portAt(l: Layout, side: Side) usize {
+        return l.transport + @as(usize, if (side == .src) 0 else 2);
+    }
+
+    fn endpoint(l: Layout, bytes: []const u8, side: Side) Endpoint {
+        const a = l.addrAt(side);
+        return .{
+            .addr = if (l.v6) bytes[a..][0..16].* else mapped_prefix ++ bytes[a..][0..4].*,
+            .port = std.mem.readInt(u16, bytes[l.portAt(side)..][0..2], .big),
+        };
+    }
 };
 
-/// The UDP payload of a packet, if it is UDP.
-pub fn udpPayload(bytes: []const u8) ?[]const u8 {
-    const l = Layout.of(bytes) orelse return null;
-    return if (l.protocol == .udp) bytes[l.payload..l.len] else null;
-}
+/// A UDP datagram as seen on the wire: who sent what to whom.
+pub const Datagram = struct {
+    src: Endpoint,
+    dst: Endpoint,
+    payload: []const u8,
+
+    /// Null unless `bytes` is a UDP packet.
+    pub fn of(bytes: []const u8) ?Datagram {
+        const l = Layout.of(bytes) orelse return null;
+        if (l.protocol != .udp) return null;
+        return .{ .src = l.endpoint(bytes, .src), .dst = l.endpoint(bytes, .dst), .payload = bytes[l.payload..l.len] };
+    }
+};
 
 /// A TCP or UDP packet that can be rewritten in place.
 pub const Packet = struct {
@@ -142,29 +168,15 @@ pub const Packet = struct {
         return !p.layout.v6 and p.bytes[6] & 0x20 != 0;
     }
 
-    const Side = enum { src, dst };
-
-    fn addrAt(p: Packet, side: Side) usize {
-        return if (p.layout.v6) (if (side == .src) 8 else 24) else (if (side == .src) 12 else 16);
-    }
-
-    fn portAt(p: Packet, side: Side) usize {
-        return p.layout.transport + @as(usize, if (side == .src) 0 else 2);
-    }
-
-    fn endpoint(p: Packet, side: Side) Endpoint {
-        const a = p.addrAt(side);
-        return .{
-            .addr = if (p.layout.v6) p.bytes[a..][0..16].* else mapped_prefix ++ p.bytes[a..][0..4].*,
-            .port = std.mem.readInt(u16, p.bytes[p.portAt(side)..][0..2], .big),
-        };
+    fn endpoint(p: Packet, side: Layout.Side) Endpoint {
+        return p.layout.endpoint(p.bytes, side);
     }
 
     /// An IPv4 packet only takes IPv4 endpoints.
-    fn setEndpoint(p: Packet, side: Side, e: Endpoint) void {
-        const a = p.addrAt(side);
+    fn setEndpoint(p: Packet, side: Layout.Side, e: Endpoint) void {
+        const a = p.layout.addrAt(side);
         if (p.layout.v6) p.bytes[a..][0..16].* = e.addr else p.bytes[a..][0..4].* = e.addr[12..16].*;
-        std.mem.writeInt(u16, p.bytes[p.portAt(side)..][0..2], e.port, .big);
+        std.mem.writeInt(u16, p.bytes[p.layout.portAt(side)..][0..2], e.port, .big);
     }
 
     /// Recomputes the IPv4 header checksum and the TCP or UDP checksum.
@@ -339,7 +351,10 @@ test "IPv6 UDP: endpoints, payload and checksum" {
     const p = Packet.parse(&bytes).?;
     try testing.expect(p.isV6() and p.src().isLoopback() and !p.dst().isLoopback());
     try testing.expectEqualStrings("hello", p.payload());
-    try testing.expectEqualStrings("hello", udpPayload(&bytes).?);
+    const d = Datagram.of(&bytes).?;
+    try testing.expectEqualStrings("hello", d.payload);
+    try testing.expectEqual(p.src(), d.src);
+    try testing.expectEqual(5353, d.dst.port);
     // Padding after the packet is not payload.
     var padded = bytes ++ @as([6]u8, @splat(0));
     try testing.expectEqualStrings("hello", Packet.parse(&padded).?.payload());
@@ -356,7 +371,7 @@ test "fragments, other protocols and short packets are not parsed" {
     try testing.expectEqual(null, Packet.parse(&icmp));
     var short = syn4;
     try testing.expectEqual(null, Packet.parse(short[0..30]));
-    try testing.expectEqual(null, udpPayload(&syn4));
+    try testing.expectEqual(null, Datagram.of(&syn4));
     var lying = syn4;
     lying[3] = 0x30; // claims 48 bytes
     try testing.expectEqual(null, Packet.parse(&lying));
@@ -389,7 +404,10 @@ test "UDP datagrams are built either way round" {
     const p = udp(&out, b, a, "answer").?;
     try testing.expectEqual(b, p.src());
     try testing.expectEqual(a, p.dst());
-    try testing.expectEqualStrings("answer", udpPayload(p.bytes).?);
+    const d = Datagram.of(p.bytes).?;
+    try testing.expectEqualStrings("answer", d.payload);
+    try testing.expectEqual(b, d.src);
+    try testing.expectEqual(a, d.dst);
     try checksumsHold(p);
     try testing.expectEqual(p.layout, Packet.parse(p.bytes).?.layout);
     try testing.expect(!p.isFragment());

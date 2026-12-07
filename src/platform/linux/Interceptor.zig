@@ -190,7 +190,7 @@ pub fn run(self: *Interceptor, io: Io, e: *engine.Engine, datagrams: *UdpRelay) 
 fn learnNames(io: Io, e: *engine.Engine) Io.Cancelable!void {
     const socket = dns_sniffer.open() catch |err| return log.warn("not learning host names from DNS: {t}", .{err});
     defer socket.close(io);
-    return dns_sniffer.run(io, socket, e, engine.Engine.observeDns);
+    return dns_sniffer.run(io, socket, e, engine.Engine.sniffed);
 }
 
 fn carry(self: *Interceptor, io: Io, datagrams: *UdpRelay) RunError!void {
