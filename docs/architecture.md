@@ -73,9 +73,13 @@ tested on any system; the interceptor only moves packets. The relay
 listens on every address, because a reflected connection arrives at the
 address the application used, and the packet filter drops anything for
 the relay port that this program did not inject. Windows Firewall would
-still drop those arrivals on any interface but loopback, as it does for any
-program it has no rule for, so at start the program adds an inbound allow
-rule for its own executable (once per path; best effort, logged).
+still drop those arrivals on any interface but loopback whenever it cannot
+ask the user (a service, or a Public network such as a VPN adapter). So
+while interception runs, a rule allows TCP to the relay port for this
+executable only; it opens nothing the packet filter does not already close,
+and is removed when interception stops (one left by a crash is replaced at
+the next start). If it cannot be added, interception goes on and a warning
+says why remote connections may time out.
 
 Each new connection's owner is looked up once, at its SYN. This program's
 own connections, the kernel's, and (with a process scope) those of

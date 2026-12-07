@@ -135,7 +135,7 @@ const Fixture = struct {
             .loopback = true,
             .scope = f.scope.option(),
         }) catch |err| return if (err == error.AccessDenied) unprivileged() else err;
-        errdefer f.interceptor.deinit();
+        errdefer f.interceptor.deinit(io);
         f.gate = .{ .inner = f.interceptor.origins() };
         f.relay = .{ .engine = f.engine, .origins = .{ .ptr = &f.gate, .lookupFn = Gate.lookup } };
         f.tasks = .init;
@@ -151,7 +151,7 @@ const Fixture = struct {
 
     fn stop(f: *Fixture) void {
         f.tasks.cancel(f.io);
-        f.interceptor.deinit();
+        f.interceptor.deinit(f.io);
         f.listener.deinit(f.io);
         f.engine.destroy();
         f.scope.destroy(f.io);
@@ -319,4 +319,18 @@ test "two connections from the same local port on different addresses are kept a
     var out_b: [64]u8 = undefined;
     try testing.expectEqualStrings("one:a", try f.finish(&child_a, &out_a));
     try testing.expectEqualStrings("two:b", try f.finish(&child_b, &out_b));
+}
+
+test "the firewall rule lasts only while interception runs" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest; // a Windows Firewall rule
+    var f: Fixture = undefined;
+    try f.start(rules_for_client);
+    const rule = f.interceptor.firewall_rule orelse {
+        f.stop();
+        return error.NoFirewallRule;
+    };
+    const there = rule.exists(f.io);
+    f.stop();
+    try testing.expect(there);
+    try testing.expect(!rule.exists(testing.io));
 }

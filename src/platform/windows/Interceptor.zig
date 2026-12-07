@@ -39,6 +39,8 @@ self_pid: u32,
 buffers: *[2][WinDivert.mtu_max]u8,
 /// Set when packets can no longer be moved.
 failed: Io.Event = .unset,
+/// Lets reflected connections past Windows Firewall, if it could be added.
+firewall_rule: ?firewall.Rule,
 
 pub const InitError = WinDivert.LoadError || WinDivert.OpenError || std.mem.Allocator.Error;
 pub const RunError = error{InterceptionFailed} || Io.Cancelable;
@@ -50,11 +52,12 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     var nat: Nat = try .init(gpa, .{});
     errdefer nat.deinit(gpa);
 
-    firewall.allowSelf(io);
     // Outbound TCP, and anything arriving for the relay. Packets this
     // program injects are never diverted again.
     var filter_buf: [96]u8 = undefined;
     const filter = std.fmt.bufPrintSentinel(&filter_buf, "not impostor and tcp and (outbound or tcp.DstPort == {d})", .{options.relay_port}, 0) catch unreachable;
+    const rule = firewall.Rule.add(io, options.relay_port);
+    errdefer if (rule) |r| r.remove(io);
     const divert = try lib.open(filter, .network, 0, .{});
     // From here on every outbound TCP packet waits for `run`.
     const dns = lib.open("udp.SrcPort == 53", .network, 0, .{ .sniff = true, .recv_only = true }) catch |err| dns: {
@@ -70,13 +73,15 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
         .scope = options.scope,
         .self_pid = std.os.windows.GetCurrentProcessId(),
         .buffers = buffers,
+        .firewall_rule = rule,
     };
 }
 
 /// Stops interception; connections still open through the relay are cut.
-pub fn deinit(it: *Interceptor) void {
+pub fn deinit(it: *Interceptor, io: Io) void {
     it.divert.close();
     if (it.dns) |d| d.close();
+    if (it.firewall_rule) |*r| r.remove(io);
     it.reflector.nat.deinit(gpa);
     it.table.deinit();
     gpa.destroy(it.buffers);

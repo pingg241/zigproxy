@@ -67,7 +67,7 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     defer _ = linux.close(cgroup);
 
     var self: Interceptor = .{};
-    errdefer self.deinit();
+    errdefer self.deinit(io);
     try self.createMaps();
     try self.setLoopback(options.loopback);
     const values = self.slotValues(options.relay_port, options.relay_v6);
@@ -81,7 +81,7 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
 }
 
 /// Detaches the programs and frees the maps; safe on a partly built one.
-pub fn deinit(self: *Interceptor) void {
+pub fn deinit(self: *Interceptor, _: Io) void {
     for (self.links.values ++ self.maps.values) |fd| if (fd >= 0) {
         _ = linux.close(fd);
     };
@@ -213,7 +213,7 @@ test "finds the cgroup2 mount" {
 test "the kernel accepts the programs" {
     if (linux.geteuid() != 0) return error.SkipZigTest;
     var self: Interceptor = .{};
-    defer self.deinit();
+    defer self.deinit(testing.io);
     try self.createMaps();
     for ([_]bool{ false, true }) |v6| {
         for (std.enums.values(Hook)) |hook| _ = linux.close(try load(hook, self.slotValues(24010, v6)));
@@ -226,9 +226,9 @@ test "the kernel accepts the programs" {
 
 test "a partly built interceptor is released" {
     var self: Interceptor = .{};
-    self.deinit(); // nothing created
+    self.deinit(testing.io); // nothing created
     if (linux.geteuid() != 0) return;
     self.maps.set(.pending, try Map.pending.create());
-    self.deinit(); // the first map only, as when the second fails
+    self.deinit(testing.io); // the first map only, as when the second fails
     try testing.expectEqual(@as(linux.fd_t, -1), self.maps.get(.pending));
 }

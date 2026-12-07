@@ -114,7 +114,7 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
         .loopback = loopback,
         .scope = scope,
     });
-    defer interceptor.deinit();
+    defer interceptor.deinit(io);
     var relay: Relay = .{ .engine = e, .origins = interceptor.origins() };
 
     var tasks: Io.Group = .init;

@@ -1,31 +1,59 @@
 //! Reflected connections reach the relay as inbound traffic on the
 //! interface the application used. Windows Firewall lets loopback through
-//! but drops the rest for a program it has no rule for (with no prompt
-//! for a service, or on a network classed Public, as VPN adapters
-//! usually are), and the application times out. So this program allows
-//! itself inbound, as the user would by answering the firewall's prompt;
-//! the packet filter already keeps out everything it did not reflect.
+//! but, for a program it has no rule for, drops the rest whenever it
+//! cannot ask (a service, or a network classed Public, as VPN adapters
+//! usually are), and the application times out.
+//!
+//! So while interception runs, this program allows TCP to the relay's
+//! port, for its own executable only. That opens nothing the packet filter
+//! does not already close: it drops every packet for that port that this
+//! program did not reflect. The rule is removed when interception stops.
 
 const std = @import("std");
 const Io = std.Io;
 
 const log = std.log.scoped(.windows);
 
-/// Adds an inbound allow rule for this executable, one per path, unless
-/// it exists. Best effort: interception goes on without it.
-pub fn allowSelf(io: Io) void {
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch return];
-    var name_buf: [32]u8 = undefined;
-    const name = std.fmt.bufPrint(&name_buf, "name=zigproxy-relay-{x:0>8}", .{pathHash(exe)}) catch unreachable;
-    if (netsh(io, &.{ "show", "rule", name })) return;
-    var program_buf: [std.fs.max_path_bytes + 8]u8 = undefined;
-    const program = std.fmt.bufPrint(&program_buf, "program={s}", .{exe}) catch return;
-    if (netsh(io, &.{ "add", "rule", name, "dir=in", "action=allow", program, "enable=yes", "profile=any" }))
-        log.info("Windows Firewall: allowed {s} to receive reflected connections", .{exe})
-    else
-        log.warn("could not add a Windows Firewall rule; if connections time out, allow {s} inbound on every network profile", .{exe});
-}
+pub const Rule = struct {
+    buf: [40]u8,
+    len: u8,
+
+    /// The `name=` argument naming this rule in netsh.
+    fn arg(r: *const Rule) []const u8 {
+        return r.buf[0..r.len];
+    }
+
+    /// Adds the rule, replacing one left behind under the same name.
+    /// Null if it could not be added: interception goes on without it.
+    pub fn add(io: Io, relay_port: u16) ?Rule {
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exe = exe_buf[0 .. std.process.executablePath(io, &exe_buf) catch return null];
+        var r: Rule = undefined;
+        // One per executable and port, however the path is spelled.
+        r.len = @intCast((std.fmt.bufPrint(&r.buf, "name=zigproxy-relay-{x:0>8}-{d}", .{ pathHash(exe), relay_port }) catch unreachable).len);
+        _ = netsh(io, &.{ "delete", "rule", r.arg() });
+        var program_buf: [std.fs.max_path_bytes + 8]u8 = undefined;
+        const program = std.fmt.bufPrint(&program_buf, "program={s}", .{exe}) catch return null;
+        var port_buf: [16]u8 = undefined;
+        const port = std.fmt.bufPrint(&port_buf, "localport={d}", .{relay_port}) catch unreachable;
+        const args = .{ "add", "rule", r.arg(), "dir=in", "action=allow", "protocol=TCP", port, program, "profile=any" };
+        if (!netsh(io, &args)) {
+            log.warn("could not allow TCP port {d} through Windows Firewall; connections to other machines may time out", .{relay_port});
+            return null;
+        }
+        return r;
+    }
+
+    pub fn remove(r: *const Rule, io: Io) void {
+        if (!netsh(io, &.{ "delete", "rule", r.arg() }))
+            log.warn("could not remove the Windows Firewall rule {s}", .{r.arg()[5..]});
+    }
+
+    /// Whether the rule is in place.
+    pub fn exists(r: *const Rule, io: Io) bool {
+        return netsh(io, &.{ "show", "rule", r.arg() });
+    }
+};
 
 /// Whether `netsh advfirewall firewall <args>` succeeded.
 fn netsh(io: Io, args: []const []const u8) bool {
@@ -44,7 +72,7 @@ fn netsh(io: Io, args: []const []const u8) bool {
     return term == .exited and term.exited == 0;
 }
 
-/// Windows paths are case-insensitive: one rule per file, however spelled.
+/// Windows paths are case-insensitive.
 fn pathHash(path: []const u8) u32 {
     var h: std.hash.Fnv1a_32 = .init();
     for (path) |c| h.update(&.{std.ascii.toLower(c)});

@@ -4,7 +4,7 @@
 //!
 //! Every platform's `Interceptor` has the same surface:
 //!   relay_bind: Relay.Bind                 where the relay must listen
-//!   init(io, Options) !Interceptor         deinit(*Interceptor)
+//!   init(io, Options) !Interceptor         deinit(*Interceptor, io)
 //!   origins(*Interceptor) Relay.Origins
 //!   setLoopback(*Interceptor, bool) !void
 //!   run(*Interceptor, io, *Engine) Cancelable!void
@@ -41,7 +41,7 @@ const Unsupported = struct {
     pub fn init(_: std.Io, _: Options) error{Unsupported}!Unsupported {
         return error.Unsupported;
     }
-    pub fn deinit(_: *Unsupported) void {}
+    pub fn deinit(_: *Unsupported, _: std.Io) void {}
     pub fn origins(_: *Unsupported) engine.Relay.Origins {
         unreachable;
     }
