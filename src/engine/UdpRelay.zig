@@ -327,7 +327,12 @@ fn decide(engine: *Engine, io: Io, snap: *Engine.Snapshot, origin: Relay.Origin)
         .host = if (hint) |h| h.name else null,
     };
     const decision = snap.config.decide(flow);
-    log.info("{f}", .{Relay.Description{ .origin = origin, .flow = flow, .verdict = decision.verdict, .fallback = decision.fallback }});
+    const desc: Relay.Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict, .fallback = decision.fallback };
+    // Blocked, perhaps unexpectedly: say how to let it through.
+    if (decision.fallback and decision.verdict == .block)
+        log.warn("{f}. " ++ Config.udp_direct_hint, .{desc})
+    else
+        log.info("{f}", .{desc});
     return decision.verdict;
 }
 

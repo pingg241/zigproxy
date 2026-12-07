@@ -93,8 +93,11 @@ fn load(gpa: Allocator, io: Io, path: []const u8) ?Config {
         return null;
     };
     for (0..config.rules.len) |i| if (config.fallsBackForUdp(i)) log.warn(
-        "{s}: rule {d} sends UDP to a proxy that cannot carry it (only a single SOCKS5 proxy can); that UDP is {s}",
-        .{ path, i + 1, if (config.udp_fallback == .block) "blocked" else "sent direct" },
+        "{s}: rule {d} sends UDP to a proxy that cannot carry it (only a single SOCKS5 proxy can); {s}",
+        .{ path, i + 1, switch (config.udp_fallback) {
+            .block => "that UDP is blocked so that none leaks around the proxy. " ++ Config.udp_direct_hint,
+            .direct => "that UDP is sent direct, around the proxy (\"udp_fallback\": \"direct\")",
+        } },
     );
     return config;
 }

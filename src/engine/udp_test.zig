@@ -215,17 +215,18 @@ test "a proxied flow goes through a SOCKS5 association" {
     try testing.expectEqual(@as(u32, 1), h.proxy.tunnels.load(.monotonic));
 }
 
-test "UDP a proxy cannot carry falls back as configured" {
+test "UDP a proxy cannot carry is blocked by default, or sent direct if configured" {
     const rules =
         \\  "proxies": [{"id": 1, "type": "http", "host": "127.0.0.1", "port": $P}],
         \\  "rules": [{"processes": ["dig"], "protocol": "udp", "localhost": true, "action": "proxy", "proxy": 1}]}
     ;
     {
         var h: Harness = undefined;
-        try h.start("{\"udp_fallback\": \"block\",\n" ++ rules, .http);
+        try h.start("{\n" ++ rules, .http); // blocked unless set otherwise
         defer h.stop();
         h.send(5000, "ping");
         try h.expectSilence(0);
+        try testing.expectEqual(@as(u32, 0), h.echo.received.load(.monotonic));
     }
     {
         var h: Harness = undefined;

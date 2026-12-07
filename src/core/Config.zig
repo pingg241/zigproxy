@@ -20,6 +20,10 @@ relay: Relay,
 /// What happens to UDP that a rule sends to a proxy unable to carry it.
 udp_fallback: UdpFallback,
 
+/// How to let UDP a proxy cannot carry go direct, for warnings about it.
+pub const udp_direct_hint = "If it should go direct instead, set \"udp_fallback\": \"direct\", " ++
+    "or add a rule above it with \"protocol\": \"udp\" and \"action\": \"direct\".";
+
 /// `block` by default: a rule asked for a proxy, so the flow is not sent
 /// around it unless the configuration says so (`direct`, as ProxyBridge).
 pub const UdpFallback = enum { block, direct };
