@@ -519,7 +519,7 @@ const Run = struct {
 };
 
 fn netsh(io: Io, args: []const []const u8) bool {
-    var argv: [10][]const u8 = undefined;
+    var argv: [16][]const u8 = undefined;
     argv[0..3].* = .{ "netsh.exe", "advfirewall", "firewall" };
     @memcpy(argv[3..][0..args.len], args);
     var child = std.process.spawn(io, .{ .argv = argv[0 .. args.len + 3], .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return false;
