@@ -142,6 +142,22 @@ zig build -Dtarget=x86_64-windows -Dwindivert=<dir with WinDivert.dll>
 The end-to-end suite intercepts for real and needs root or administrator;
 it skips without, unless built with `-De2e-required`.
 
+## Releases
+
+For each new version, update `build.zig.zon` and add
+`.github/release-notes/vX.Y.Z.md`, then merge to `main`. In **Actions →
+Release → Run workflow**, select `main` and enter the matching `vX.Y.Z`.
+Leave **Publish** off to build five packages and `SHA256SUMS` without
+changing tags or releases. Turn it on only to ship a new version. Publishing
+requires successful main CI for the exact commit checked out by this run
+and refuses to reuse an existing tag. If no CI run started after the merge,
+run **CI** on `main` manually before publishing. The Windows package does not
+bundle WinDivert.
+
+To build locally, run `ci/package.sh dist` with Zig 0.17.1. The output
+directory must be empty. Verify the archives with
+`(cd dist && sha256sum -c SHA256SUMS)`.
+
 ## License
 
 MIT. WinDivert, which the Windows build loads at run time, is LGPL-3.0 or

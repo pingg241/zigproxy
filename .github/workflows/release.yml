@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version tag (vX.Y.Z, must match build.zig.zon)
+        required: true
+        type: string
+      publish:
+        description: Publish the tag and GitHub Release (off = build artifacts only)
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'ci/package.sh'
+
+permissions: {}
+
+env:
+  ZIG_VERSION: 0.17.1
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate version and release prerequisites
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          tag=v$(sed -nE 's/^ *\.version = "([^"]+)",$/\1/p' build.zig.zon)
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a stable SemVer version in build.zig.zon"; exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED_VERSION" != "$tag" ]]; then
+            echo "::error::Requested tag must match build.zig.zon ($tag)"; exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PUBLISH" == true ]]; then
+            test -s ".github/release-notes/$tag.md" || { echo "::error::Missing release notes for $tag"; exit 1; }
+            refs=$(git ls-remote --refs "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag")
+            if [[ -n "$refs" ]]; then
+              echo "::error::Tag $tag already exists; refusing to replace it"; exit 1
+            fi
+            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f branch=main -f head_sha="$GITHUB_SHA" -F per_page=20 |
+              jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | map(select(.event == "push" or .event == "workflow_dispatch")) | .[0] | .head_sha == $sha and .conclusion == "success"' ||
+              { echo "::error::The latest main CI for this exact commit must pass before publishing"; exit 1; }
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build and verify release packages
+        env:
+          TAG: ${{ steps.validate.outputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          ci/package.sh dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          tar -xzf "dist/zigproxy-${TAG#v}-x86_64-linux.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/zigproxy-${TAG#v}-x86_64-linux/zigproxy" version
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PUBLISH" == true ]]; then
+            cp ".github/release-notes/$TAG.md" dist/release-notes.md
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: dist
+
+      - name: Publish only verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.package.outputs.tag }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 5
+          refs=$(git ls-remote --refs "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG")
+          if [[ -n "$refs" ]]; then
+            echo "::error::Tag $TAG already exists; refusing to publish against it"; exit 1
+          fi
+          gh release create "$TAG" ./*.tar.gz ./*.zip SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "zigproxy $TAG" \
+            --notes-file release-notes.md
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
+          test "$actual" = "$GITHUB_SHA"
