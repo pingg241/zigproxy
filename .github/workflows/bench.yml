@@ -1,0 +1,70 @@
+name: Benchmark
+
+# Throughput, latency and zigproxy's own CPU and memory, on GitHub's
+# runners (shared virtual machines: compare columns within one run, not
+# numbers across runs). The report is in the job summary.
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: Smaller transfers and fewer connections
+        type: boolean
+        default: false
+  push:
+    branches: ['perf/**']
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+  WINDIVERT_VERSION: 2.2.2
+  WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
+
+jobs:
+  bench:
+    name: bench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Fetch WinDivert
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/windivert.zip" "https://github.com/basil00/WinDivert/releases/download/v$WINDIVERT_VERSION/WinDivert-$WINDIVERT_VERSION-A.zip"
+          echo "$WINDIVERT_SHA256  $RUNNER_TEMP/windivert.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/windivert.zip" -d "$RUNNER_TEMP"
+          echo "WINDIVERT_ARG=-Dwindivert=$RUNNER_TEMP/WinDivert-$WINDIVERT_VERSION-A/x64" >> "$GITHUB_ENV"
+      - name: Machine
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; free -m | head -2;
+          else powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Format-List; (Get-CimInstance Win32_OperatingSystem).Caption"; fi
+      - name: Format (temporary, shows diffs)
+        if: runner.os == 'Linux'
+        run: for f in build.zig src/bench/*.zig src/testing/mock.zig; do zig fmt --stdin < "$f" | diff -u "$f" - || true; done
+      - name: Build
+        shell: bash
+        run: zig build check -Doptimize=ReleaseSafe ${WINDIVERT_ARG:-}
+      - name: Benchmark
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then as_root=(sudo -E env "PATH=$PATH"); fi
+          args=()
+          if [ "${{ inputs.quick }}" = true ]; then args+=(--quick); fi
+          "${as_root[@]}" zig build bench -Doptimize=ReleaseSafe ${WINDIVERT_ARG:-} -- "${args[@]}" | tee bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Unload WinDivert
+        if: always() && runner.os == 'Windows'
+        run: sc.exe stop WinDivert; exit 0
+      - name: Own caches again
+        if: always() && runner.os == 'Linux'
+        run: sudo chown -R "$(id -u):$(id -g)" .zig-cache "$HOME/.cache/zig" || true

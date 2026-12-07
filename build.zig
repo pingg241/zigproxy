@@ -161,6 +161,40 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&t.step);
     }
     check.dependOn(&exe.step);
+
+    // Benchmarks: the real program, intercepting a client process that
+    // runs workloads against servers in the benchmark (see src/bench).
+    const bench_client = b.addExecutable(.{ .name = "zigproxy-bench-client", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bench/client.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const bench_options = b.addOptions();
+    if (is_windows and windivert != null) {
+        // zigproxy loads WinDivert from its own directory, and picks the
+        // client by its executable name.
+        const files = b.addWriteFiles();
+        bench_options.addOptionPath("program", files.addCopyFile(exe.getEmittedBin(), "zigproxy.exe"));
+        for (windivert_files) |name| _ = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ windivert.?, name }) }, name);
+        bench_options.addOptionPath("client", files.addCopyFile(bench_client.getEmittedBin(), "zigproxy-bench-client.exe"));
+    } else {
+        bench_options.addOptionPath("program", exe.getEmittedBin());
+        bench_options.addOptionPath("client", bench_client.getEmittedBin());
+    }
+    const bench = b.addExecutable(.{ .name = "zigproxy-bench", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bench/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mock", .module = mock },
+            .{ .name = "bench", .module = bench_options.createModule() },
+        },
+    }) });
+    const bench_run = b.addRunArtifact(bench);
+    if (b.args) |args| bench_run.addArgs(args);
+    b.step("bench", "Measure throughput, latency and zigproxy's CPU and memory (needs root or administrator)").dependOn(&bench_run.step);
+    check.dependOn(&bench.step);
+    check.dependOn(&bench_client.step);
 }
 
 const zon_version = @import("build.zig.zon").version;
