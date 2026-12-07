@@ -23,7 +23,7 @@ relay and rule engine, and a small redirect per platform. See
 | Loopback destinations | with `"localhost": true` in a rule | with `"localhost": true` in a rule | never, nor the host's own addresses |
 | Host-name rules | from DNS seen on the host | from DNS seen on the host | not available (no DNS sniffer yet) |
 | Who sent a UDP datagram | the socket, exactly | the process, from the UDP table, remembered 10 s per endpoint | n/a |
-| Reload | `SIGHUP` | not available | `SIGHUP` |
+| Reload | `SIGHUP`, or the control interface | the control interface | `SIGHUP`, or the control interface |
 | Changes to the system | none that outlive the process | an inbound firewall rule for the relay port while running | rules in the anchor, and a claim file in /var/run |
 | After a forced kill | interception ends with the process | interception ends with the process; the firewall rule is swept at the next start | the rules keep redirecting until the next start clears them |
 
@@ -40,11 +40,72 @@ zigproxy run config.json         # intercept until Ctrl+C or SIGTERM
 zigproxy run config.json --scope /sys/fs/cgroup/browsers           # Linux
 zigproxy run config.json --scope "C:\Program Files\Mozilla Firefox\*"  # Windows
 zigproxy run config.json --scope alice                             # macOS
+zigproxy run config.json --control 7070  # also serve the control interface
 zigproxy version
 ```
 
 A reload keeps running connections on the rules they started with; an
 invalid file leaves the running configuration in place.
+
+### Desktop app (Windows)
+
+`zigproxy-app.exe`, next to `zigproxy.exe` and WinDivert, is a window for
+the same work without a terminal or JSON: choose programs (or click "加规则"
+on a live connection), write rules, add proxies, then start and stop. It
+runs as you; each start asks Windows once for administrator rights to run
+`zigproxy.exe`, and from then on the app talks to it only through the
+control interface below. Closing the window while zigproxy runs asks
+whether to leave it running in the background; opening the app again finds
+it.
+
+| File | Holds |
+|---|---|
+| `%APPDATA%\zigproxy\config.json` | the configuration the app edits; checked with zigproxy's own parser before every save |
+| `%APPDATA%\zigproxy\desktop.txt` | the app's look: `system`, `light` or `dark` |
+| `%LOCALAPPDATA%\zigproxy\control-token`, `control-port` | how the app reaches the running zigproxy |
+| `%LOCALAPPDATA%\zigproxy\zigproxy.log` | zigproxy's log from the last start the app made |
+
+### Desktop app (Linux)
+
+`zigproxy-app`, next to `zigproxy`, is the same window on Linux: an X11
+window (XWayland on Wayland desktops) drawn with cairo and pango. Each start
+asks for administrator rights through `pkexec`, so the desktop's polkit
+agent shows its password prompt; the app itself runs as you. Choosing a
+program and the question when closing while zigproxy runs use `zenity` or
+`kdialog` when one is installed. Building it needs the X11, cairo and
+pango development packages (on Debian and Ubuntu: `libx11-dev
+libcairo2-dev libpango1.0-dev`); `-Ddesktop=false` leaves it out.
+`share/applications/zigproxy.desktop` puts it in the desktop's app list
+when the install prefix is on `PATH`.
+
+| File | Holds |
+|---|---|
+| `~/.config/zigproxy/config.json`, `desktop.txt` | as on Windows |
+| `~/.local/state/zigproxy/control-token`, `control-port`, `zigproxy.log` | as on Windows; the directory is readable by you alone |
+
+The app's pages, drawing and behaviour are platform-neutral and tested
+without a window (`zig build test-desktop-flow`): adding a proxy and a
+rule, starting, a reload changing zigproxy's state, and stopping, against
+the real control interface in-process with nothing intercepted.
+
+### Control interface
+
+`--control <port>` serves a small HTTP interface on `127.0.0.1` only. The
+desktop app uses it to show live connections with the rule and proxy each
+one took, the hit count of every rule, and to save the configuration,
+reload and stop; the app itself runs without privileges. Every call needs
+the access token in an `Authorization: Bearer` header: `--control-token
+<file>` reads it from a file (32 hexadecimal digits), otherwise a random one
+is printed at start. Calls whose `Host` or `Origin` is not the interface's
+own address are refused, so web pages cannot drive it.
+
+| Call | Does |
+|---|---|
+| `GET /api/state` | connections, totals, rule hits, reload status |
+| `GET /api/config` | the configuration file's text and its generation |
+| `POST /api/check` | validates a configuration without applying it |
+| `PUT /api/config` | validates, writes the file, reloads |
+| `POST /api/reload`, `POST /api/stop` | as `SIGHUP` and `SIGTERM` |
 
 On Windows, put `WinDivert.dll` and `WinDivert64.sys` from
 [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases) next to
@@ -136,7 +197,7 @@ zig build test                               # every suite
 zig build test-dns                           # one suite
 ci/run-suites.sh test                        # every suite in isolation, with a summary
 zig build check -Dtarget=aarch64-macos       # compile-only check
-zig build -Dtarget=x86_64-windows -Dwindivert=<dir with WinDivert.dll>
+zig build -Dtarget=x86_64-windows -Dwindivert=<dir with WinDivert.dll>  # also zigproxy-app.exe
 ```
 
 The end-to-end suite intercepts for real and needs root or administrator;

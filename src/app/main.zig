@@ -8,6 +8,7 @@ const engine = @import("engine");
 const platform = @import("platform");
 const options = @import("options");
 const signals = @import("signals.zig");
+const Control = @import("control.zig");
 
 const Config = core.Config;
 const Engine = engine.Engine;
@@ -19,7 +20,8 @@ const log = std.log.scoped(.zigproxy);
 pub const std_options: std.Options = .{ .log_level = .info };
 
 const usage =
-    \\usage: zigproxy run <config.json> [--scope <processes>]
+    \\usage: zigproxy run <config.json> [--scope <processes>] [--control <port>]
+    \\                    [--control-token <file>]
     \\       zigproxy check <config.json>
     \\       zigproxy version
     \\
@@ -29,11 +31,17 @@ const usage =
     \\  --scope  only intercept these processes (Linux: a cgroup v2 directory;
     \\           Windows: a process name or path pattern, as in rules;
     \\           macOS: a user name or number)
+    \\  --control        serve the control interface (used by the desktop
+    \\                   app) on 127.0.0.1:<port>
+    \\  --control-token  read its access token from this file (32 hex
+    \\                   digits); without it, a random token is printed
     \\
 ;
 
+const Run = struct { config: []const u8, scope: ?[]const u8 = null, control: ?u16 = null, control_token: ?[]const u8 = null };
+
 const Command = union(enum) {
-    run: struct { config: []const u8, scope: ?[]const u8 = null },
+    run: Run,
     check: []const u8,
     version,
 
@@ -47,8 +55,14 @@ const Command = union(enum) {
         var cmd: Command = .{ .run = .{ .config = args[2] } };
         var rest = args[3..];
         while (rest.len > 0) : (rest = rest[2..]) {
-            if (rest.len < 2 or !std.mem.eql(u8, rest[0], "--scope")) return null;
-            cmd.run.scope = rest[1];
+            if (rest.len < 2) return null;
+            if (std.mem.eql(u8, rest[0], "--scope")) {
+                cmd.run.scope = rest[1];
+            } else if (std.mem.eql(u8, rest[0], "--control")) {
+                cmd.run.control = std.fmt.parseInt(u16, rest[1], 10) catch return null;
+            } else if (std.mem.eql(u8, rest[0], "--control-token")) {
+                cmd.run.control_token = rest[1];
+            } else return null;
         }
         return cmd;
     }
@@ -63,7 +77,7 @@ pub fn main(init: std.process.Init) !u8 {
     switch (command) {
         .version => std.debug.print("zigproxy {s}\n", .{options.version}),
         .check => |path| {
-            var config = load(init.gpa, init.io, path) orelse return 1;
+            var config = load(init.gpa, init.io, path, null) orelse return 1;
             defer config.deinit();
             std.debug.print("{s}: {d} proxies, {d} rules{s}{s}\n", .{
                 path,
@@ -73,7 +87,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (config.usesLoopback()) ", intercepts loopback" else "",
             });
         },
-        .run => |r| run(init.gpa, init.io, r.config, r.scope) catch |err| {
+        .run => |r| run(init.gpa, init.io, r) catch |err| {
             log.err("{t}", .{err});
             return 1;
         },
@@ -81,16 +95,20 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-/// Reads and validates a configuration, explaining any problem on stderr.
-fn load(gpa: Allocator, io: Io, path: []const u8) ?Config {
+/// Reads and validates a configuration, explaining any problem on stderr
+/// and, given one, in `why`.
+fn load(gpa: Allocator, io: Io, path: []const u8, why: ?*Config.Diagnostic) ?Config {
+    var diag: Config.Diagnostic = .{};
+    const d = why orelse &diag;
     const json = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch |err| {
         log.err("{s}: {t}", .{ path, err });
+        d.len = if (std.fmt.bufPrint(&d.buf, "{s}: {t}", .{ path, err })) |m| m.len else |_| 0;
         return null;
     };
     defer gpa.free(json);
-    var diag: Config.Diagnostic = .{};
-    const config = Config.parse(gpa, json, &diag) catch |err| {
-        log.err("{s}: {s}", .{ path, if (err == error.InvalidConfig) diag.message() else @errorName(err) });
+    const config = Config.parse(gpa, json, d) catch |err| {
+        if (err != error.InvalidConfig) d.len = if (std.fmt.bufPrint(&d.buf, "{t}", .{err})) |m| m.len else |_| 0;
+        log.err("{s}: {s}", .{ path, d.message() });
         return null;
     };
     for (0..config.rules.len) |i| if (config.fallsBackForUdp(i)) log.warn(
@@ -103,9 +121,11 @@ fn load(gpa: Allocator, io: Io, path: []const u8) ?Config {
     return config;
 }
 
-fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
+fn run(gpa: Allocator, io: Io, r: Run) !void {
+    const path = r.config;
+    const scope = r.scope;
     signals.install(io);
-    const config = load(gpa, io, path) orelse return error.InvalidConfig;
+    const config = load(gpa, io, path, null) orelse return error.InvalidConfig;
     const loopback = config.usesLoopback();
     const port = config.relay.tcp_port;
     const e = Engine.create(gpa, io, config) catch |err| {
@@ -128,6 +148,16 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
     var datagrams: Interceptor.UdpRelay = .init(gpa, e, interceptor.replies());
     defer datagrams.deinit(io);
 
+    // Declared before the tasks, so they end before these go.
+    var token: ?[32]u8 = null;
+    if (r.control_token) |file| token = Control.readToken(gpa, io, file) catch |err| {
+        log.err("{s}: {t} (expected 32 hexadecimal digits)", .{ file, err });
+        return err;
+    };
+    var control: Control = .init(gpa, io, e, path, scope, listener.port(), token, forward);
+    var control_server: ?Io.net.Server = null;
+    defer if (control_server) |*s| s.deinit(io);
+
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
     try tasks.concurrent(io, Relay.run, .{ &relay, io, &listener });
@@ -135,7 +165,19 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
     try tasks.concurrent(io, supervised(Interceptor), .{ &interceptor, io, e, &datagrams, &failed });
     log.info("relaying on port {d}", .{listener.port()});
 
-    while (signals.wait(io) == .reload) reload(gpa, io, path, e, &interceptor, port);
+    if (r.control) |control_port| {
+        control_server = try control.listen(io, control_port);
+        try tasks.concurrent(io, Control.run, .{ &control, io, &control_server.? });
+        if (token == null)
+            log.info("control interface on 127.0.0.1:{d}, token {s}", .{ control.port, control.token })
+        else
+            log.info("control interface on 127.0.0.1:{d}", .{control.port});
+    }
+
+    while (signals.wait(io) == .reload) {
+        const failure = reload(gpa, io, path, e, &interceptor, port);
+        control.noteReload(io, if (failure) |*f| f.message() else null);
+    }
     if (failed.load(.acquire)) return error.InterceptionFailed;
     log.info("stopping", .{});
 }
@@ -155,9 +197,27 @@ fn supervised(comptime I: type) fn (*I, Io, *Engine, *I.UdpRelay, *std.atomic.Va
     }.run;
 }
 
-fn reload(gpa: Allocator, io: Io, path: []const u8, e: *Engine, interceptor: *Interceptor, port: u16) void {
-    const config = load(gpa, io, path) orelse return log.warn("reload: keeping the running configuration", .{});
-    if (apply(e, interceptor, config, port)) log.info("reloaded {s}", .{path});
+/// Hands the control interface's requests to the main loop, as signals would.
+fn forward(event: Control.Event) void {
+    signals.request(switch (event) {
+        .stop => .stop,
+        .reload => .reload,
+    });
+}
+
+/// Reloads the configuration; on failure, returns why.
+fn reload(gpa: Allocator, io: Io, path: []const u8, e: *Engine, interceptor: *Interceptor, port: u16) ?Config.Diagnostic {
+    var why: Config.Diagnostic = .{};
+    const config = load(gpa, io, path, &why) orelse {
+        log.warn("reload: keeping the running configuration", .{});
+        return why;
+    };
+    if (apply(e, interceptor, config, port)) {
+        log.info("reloaded {s}", .{path});
+        return null;
+    }
+    why.len = if (std.fmt.bufPrint(&why.buf, "the new configuration could not be applied (see the log)", .{})) |m| m.len else |_| 0;
+    return why;
 }
 
 /// Applies a new configuration to connections made from now on, entirely
@@ -237,6 +297,12 @@ test "command line" {
     try t.expectEqualStrings("a.json", r.config);
     try t.expectEqualStrings("/sys/fs/cgroup/x", r.scope.?);
     try t.expectEqual(null, Command.parse(&.{ "zigproxy", "run", "a.json", "--scope" }));
+    const u = Command.parse(&.{ "zigproxy", "run", "a.json", "--control", "7080", "--scope", "x", "--control-token", "t.txt" }).?.run;
+    try t.expectEqual(7080, u.control.?);
+    try t.expectEqualStrings("x", u.scope.?);
+    try t.expectEqualStrings("t.txt", u.control_token.?);
+    try t.expectEqual(null, Command.parse(&.{ "zigproxy", "run", "a.json", "--control", "port" }));
+    try t.expectEqual(null, Command.parse(&.{ "zigproxy", "run", "a.json", "--frob", "1" }));
     try t.expectEqual(null, Command.parse(&.{ "zigproxy", "check" }));
     try t.expectEqual(null, Command.parse(&.{ "zigproxy", "frobnicate", "x" }));
     try t.expectEqual(null, Command.parse(&.{"zigproxy"}));

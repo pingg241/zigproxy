@@ -8,6 +8,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const core = @import("core");
 const Config = core.Config;
+const Monitor = @import("Monitor.zig");
 
 gpa: Allocator,
 io: Io,
@@ -15,6 +16,10 @@ mutex: Io.Mutex = .init,
 current: *Snapshot,
 names: Names,
 queries: core.dns.Queries(1024) = .{},
+/// Recent flows and totals, for the control interface.
+monitor: Monitor = .{},
+/// Bumped by every committed reload.
+generation: u64 = 1,
 
 pub const Names = core.dns.NameCache(4096);
 
@@ -24,14 +29,33 @@ pub const Names = core.dns.NameCache(4096);
 pub const Snapshot = struct {
     config: Config,
     refs: std.atomic.Value(u32),
+    /// Flows decided by each rule, then by no rule, under this
+    /// configuration.
+    hits: []std.atomic.Value(u64),
+    generation: u64 = 0,
+
+    fn init(gpa: Allocator, config: Config) Allocator.Error!*Snapshot {
+        const snap = try gpa.create(Snapshot);
+        errdefer gpa.destroy(snap);
+        const hits = try gpa.alloc(std.atomic.Value(u64), config.rules.len + 1);
+        @memset(hits, .init(0));
+        snap.* = .{ .config = config, .refs = .init(1), .hits = hits };
+        return snap;
+    }
+
+    /// Counts a flow decided by rule `rule`, or by none.
+    pub fn count(s: *Snapshot, rule: ?usize) void {
+        const i = rule orelse s.hits.len - 1;
+        _ = s.hits[@min(i, s.hits.len - 1)].fetchAdd(1, .monotonic);
+    }
 };
 
 pub fn create(gpa: Allocator, io: Io, config: Config) Allocator.Error!*Engine {
     const e = try gpa.create(Engine);
     errdefer gpa.destroy(e);
-    const snap = try gpa.create(Snapshot);
-    errdefer gpa.destroy(snap);
-    snap.* = .{ .config = config, .refs = .init(1) };
+    const snap = try Snapshot.init(gpa, config);
+    errdefer e.free(snap);
+    snap.generation = 1;
     e.* = .{ .gpa = gpa, .io = io, .current = snap, .names = try .init(gpa) };
     return e;
 }
@@ -52,7 +76,12 @@ pub fn acquire(e: *Engine) *Snapshot {
 
 pub fn release(e: *Engine, snap: *Snapshot) void {
     if (snap.refs.fetchSub(1, .acq_rel) != 1) return;
+    e.free(snap);
+}
+
+fn free(e: *Engine, snap: *Snapshot) void {
     snap.config.deinit();
+    e.gpa.free(snap.hits);
     e.gpa.destroy(snap);
 }
 
@@ -66,15 +95,15 @@ pub fn reload(e: *Engine, config: Config) Allocator.Error!void {
 /// between the two and back out with `discard`. Takes ownership of
 /// `config` on success.
 pub fn stage(e: *Engine, config: Config) Allocator.Error!*Snapshot {
-    const snap = try e.gpa.create(Snapshot);
-    snap.* = .{ .config = config, .refs = .init(1) };
-    return snap;
+    return Snapshot.init(e.gpa, config);
 }
 
 /// Makes a staged configuration current. Cannot fail.
 pub fn commit(e: *Engine, snap: *Snapshot) void {
     e.mutex.lockUncancelable(e.io);
     const old = e.current;
+    e.generation += 1;
+    snap.generation = e.generation;
     e.current = snap;
     e.mutex.unlock(e.io);
     e.release(old);

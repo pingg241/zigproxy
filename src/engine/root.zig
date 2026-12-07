@@ -8,6 +8,7 @@ pub const UdpRelay = @import("UdpRelay.zig").UdpRelay;
 pub const max_datagram = @import("UdpRelay.zig").max_datagram;
 pub const dial = @import("dial.zig");
 pub const stream = @import("stream.zig");
+pub const Monitor = @import("Monitor.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

@@ -10,6 +10,7 @@ const Io = std.Io;
 const net = Io.net;
 const core = @import("core");
 const Engine = @import("Engine.zig");
+const Monitor = @import("Monitor.zig");
 const dial = @import("dial.zig");
 const stream = @import("stream.zig");
 const proto_head_max = @import("proto").http.max_head_line;
@@ -127,8 +128,14 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     };
     const decision = config.decide(flow);
     const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict, .fallback = decision.fallback };
+    snap.count(decision.rule);
+    const seen: Monitor.Info = .{ .udp = false, .pid = origin.pid, .dst = origin.dst, .port = origin.port, .exe = flow.exeName(), .host = flow.host, .decision = decision };
+    const monitor = &relay.engine.monitor;
 
-    if (decision.verdict == .block) return log.info("{f}", .{desc});
+    if (decision.verdict == .block) {
+        monitor.ended(io, seen, false);
+        return log.info("{f}", .{desc});
+    }
 
     var buffer: [proto_head_max]u8 = undefined;
     const timeout: Io.Duration = .fromMilliseconds(config.relay.handshake_timeout_ms);
@@ -138,13 +145,17 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     if (hint) |h| if (!h.fresh) {
         target.host = null;
     };
-    const upstream = dial.dialWithin(io, timeout, decision.verdict, target, &buffer) catch |err|
+    const upstream = dial.dialWithin(io, timeout, decision.verdict, target, &buffer) catch |err| {
+        monitor.ended(io, seen, true);
         return log.warn("{f}: {t}", .{ desc, err });
+    };
     defer upstream.stream.close(io);
     log.info("{f}", .{desc});
 
-    if (upstream.early.len > 0) stream.writeAll(io, app, upstream.early) catch return;
     var counters: stream.Counters = .{};
+    const watched = monitor.open(io, seen, &counters);
+    defer monitor.close(io, watched, false);
+    if (upstream.early.len > 0) stream.writeAll(io, app, upstream.early) catch return;
     stream.pump(io, app, upstream.stream, .fromSeconds(config.relay.tcp_idle_timeout_s), &counters);
     log.debug("{f}: closed, {d} bytes sent, {d} received", .{ desc, counters.sent.raw, counters.received.raw });
 }

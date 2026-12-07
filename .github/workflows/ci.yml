@@ -22,7 +22,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig fmt --check build.zig build.zig.zon src
+      # On failure, show what zig fmt would change, not just the file names.
+      - run: zig fmt --check build.zig build.zig.zon src || { zig fmt build.zig build.zig.zon src; git diff; exit 1; }
 
   # Unit and integration suites. Each suite is its own `zig build` run, so
   # one failure never hides the others; the job fails at the end if any did.
@@ -72,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [x86_64-macos, aarch64-macos, aarch64-linux-musl, x86_64-linux-musl, aarch64-windows]
+        target: [x86_64-macos, aarch64-macos, aarch64-linux-musl, x86_64-linux-musl, aarch64-windows, x86_64-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,3 +81,102 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
       - run: zig build check -Dtarget=${{ matrix.target }}
+
+  # A Windows build to try by hand: zigproxy, the desktop app and WinDivert.
+  windows-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Fetch WinDivert
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/windivert.zip" "https://github.com/basil00/WinDivert/releases/download/v$WINDIVERT_VERSION/WinDivert-$WINDIVERT_VERSION-A.zip"
+          echo "$WINDIVERT_SHA256  $RUNNER_TEMP/windivert.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/windivert.zip" -d "$RUNNER_TEMP"
+      - run: zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe -Dstrip "-Dwindivert=$RUNNER_TEMP/WinDivert-$WINDIVERT_VERSION-A/x64" --prefix bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zigproxy-windows-x64
+          path: bundle/bin
+
+  # Launch the packaged GUI in a clean profile, with no core or driver.
+  # Rule editing and control calls are covered separately in test-desktop-flow.
+  windows-gui-smoke:
+    needs: windows-bundle
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zigproxy-windows-x64
+          path: bundle
+      - name: Open and close native window
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP 'zigproxy-gui-smoke'
+          $env:APPDATA = Join-Path $scratch 'roaming'
+          $env:LOCALAPPDATA = Join-Path $scratch 'local'
+          New-Item -ItemType Directory -Force -Path $scratch, $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+          $app = Join-Path $scratch 'zigproxy-app.exe'
+          Copy-Item -LiteralPath 'bundle/zigproxy-app.exe' -Destination $app
+          $process = Start-Process -FilePath $app -WorkingDirectory $scratch -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(25)
+            do {
+              $process.Refresh()
+              if ($process.HasExited) { throw "GUI exited before showing a window (exit $($process.ExitCode))." }
+              if ($process.MainWindowHandle -ne [IntPtr]::Zero -and $process.MainWindowTitle -eq 'zigproxy') { break }
+              Start-Sleep -Milliseconds 200
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($process.MainWindowHandle -eq [IntPtr]::Zero -or $process.MainWindowTitle -ne 'zigproxy') {
+              throw "No visible zigproxy window appeared (title: '$($process.MainWindowTitle)')."
+            }
+            if (-not $process.CloseMainWindow()) { throw 'Could not request native window close.' }
+            if (-not $process.WaitForExit(10000)) { throw 'GUI did not close in 10 seconds.' }
+            if ($process.ExitCode -ne 0) { throw "GUI closed with exit code $($process.ExitCode)." }
+            'Packaged Win32 window opened and closed without the proxy core or driver.' >> $env:GITHUB_STEP_SUMMARY
+          } finally {
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+            $process.Dispose()
+          }
+
+  # The Linux desktop app, built against the system's X11, cairo and pango,
+  # then opened under a virtual display: the window must appear in both
+  # looks. Screenshots and a build to try by hand are uploaded. No core,
+  # no root, no polkit.
+  linux-desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Install X11, cairo and pango development files
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev xvfb x11-utils xdotool imagemagick fonts-noto-cjk
+      - run: zig build check
+      - run: zig build test-desktop-linux
+      - run: zig build -Doptimize=ReleaseSafe -Dstrip --prefix bundle
+      - name: Open the window in both looks
+        run: |
+          xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-smoke.sh shots
+          echo "Linux desktop window opened in both looks without the core." >> "$GITHUB_STEP_SUMMARY"
+      - name: Add a proxy and a rule, save, reopen
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dui-dump --prefix ui-test
+          APP=ui-test/bin/zigproxy-app RELEASE_APP=bundle/bin/zigproxy-app \
+            xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-flow.sh
+          echo "Linux desktop: a proxy and a rule added by clicks were saved and still there after reopening." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zigproxy-linux-desktop-screenshots
+          path: shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zigproxy-linux-x64
+          path: bundle

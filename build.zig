@@ -42,15 +42,58 @@ pub fn build(b: *std.Build) void {
         .{ .name = "platform", .module = platform },
         .{ .name = "options", .module = build_options.createModule() },
     };
+    const strip = b.option(bool, "strip", "Omit debug information from the release executables");
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/main.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = b.option(bool, "strip", "Omit debug information from the release executable"),
+        .strip = strip,
         .imports = app_imports,
     });
     const exe = b.addExecutable(.{ .name = "zigproxy", .root_module = app });
     b.installArtifact(exe);
+
+    // The control interface on its own, for tests that drive it in-process.
+    const control = b.createModule(.{
+        .root_source_file = b.path("src/app/control.zig"),
+        .target = target,
+        .imports = app_imports,
+    });
+    // The desktop app: an unprivileged window that drives zigproxy through
+    // the control interface. On Windows it uses GDI; on Linux (glibc) it
+    // links the system's X11, cairo and pango, which need their development
+    // packages to build.
+    // Test builds only: the Linux window lists every text it drew, and where,
+    // in $ZIGPROXY_APP_DUMP so a script can click buttons by their labels.
+    // Off by default and in every shipped build, since that text can hold
+    // proxy addresses and connection details.
+    const ui_dump = b.option(bool, "ui-dump", "Test builds only: let the Linux desktop app list what it drew in $ZIGPROXY_APP_DUMP") orelse false;
+    const desktop_options = b.addOptions();
+    desktop_options.addOption(bool, "ui_dump", ui_dump);
+    const desktop_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "core", .module = core },
+        .{ .name = "desktop_options", .module = desktop_options.createModule() },
+    };
+    const desktop_os = switch (target.result.os.tag) {
+        .windows => true,
+        .linux => target.result.abi.isGnu(),
+        else => false,
+    };
+    const want_desktop = b.option(bool, "desktop", "Build the desktop app (default: on for Windows and glibc Linux)") orelse desktop_os;
+    const desktop_module = b.createModule(.{
+        .root_source_file = b.path("src/desktop/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = desktop_imports,
+        .link_libc = target.result.os.tag == .linux,
+    });
+    if (target.result.os.tag == .linux) {
+        for ([_][]const u8{ "X11", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "glib-2.0" }) |lib|
+            desktop_module.linkSystemLibrary(lib, .{});
+    }
+    const desktop = b.addExecutable(.{ .name = "zigproxy-app", .root_module = desktop_module });
+    if (target.result.os.tag == .windows) desktop.subsystem = .windows;
 
     // Windows needs WinDivert beside the program at run time. Given its
     // directory, it is installed there, and the Windows end-to-end suite
@@ -120,6 +163,17 @@ pub fn build(b: *std.Build) void {
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
         .{ .name = "macos", .root = "src/platform/root.zig", .imports = platform_imports, .os = .macos },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
+        .{ .name = "control", .root = "src/app/control.zig", .imports = app_imports },
+        .{ .name = "desktop-ui", .root = "src/desktop/ui.zig", .imports = &.{} },
+        .{ .name = "desktop-config", .root = "src/desktop/Doc.zig", .imports = desktop_imports },
+        .{ .name = "desktop-client", .root = "src/desktop/Client.zig", .imports = &.{} },
+        .{ .name = "desktop-flow", .root = "src/desktop/flow_test.zig", .imports = &.{
+            .{ .name = "core", .module = core },
+            .{ .name = "engine", .module = engine },
+            .{ .name = "control", .module = control },
+        } },
+        .{ .name = "desktop-windows", .root = "src/desktop/win32.zig", .imports = desktop_imports, .os = .windows },
+        .{ .name = "desktop-linux", .root = "src/desktop/x11.zig", .imports = desktop_imports, .os = .linux },
         .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{
             .{ .name = "core", .module = core },
             .{ .name = "engine", .module = engine },
@@ -161,6 +215,13 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&t.step);
     }
     check.dependOn(&exe.step);
+    if (want_desktop and desktop_os) {
+        b.installArtifact(desktop);
+        check.dependOn(&desktop.step);
+        if (target.result.os.tag == .linux) {
+            b.getInstallStep().dependOn(&b.addInstallFile(b.path("dist/linux/zigproxy.desktop"), "share/applications/zigproxy.desktop").step);
+        }
+    }
 
     // Benchmarks: the real program, intercepting a client process that
     // runs workloads against servers in the benchmark (see src/bench).
