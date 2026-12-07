@@ -62,8 +62,8 @@ pub fn init(gpa: Allocator, io: Io, e: *Engine, config_path: []const u8, scope: 
     };
 }
 
-/// Reads a token from a file: 32 hexadecimal digits, then optional white
-/// space. The desktop app writes it there, readable only by its user, so it
+/// Reads a token from a file: 32 hexadecimal digits, with optional white
+/// space around them. The desktop app writes it there, readable only by its user, so it
 /// never appears on a command line that other users can list.
 pub fn readToken(gpa: Allocator, io: Io, path: []const u8) ![32]u8 {
     const text = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(128));
@@ -72,7 +72,7 @@ pub fn readToken(gpa: Allocator, io: Io, path: []const u8) ![32]u8 {
 }
 
 fn parseToken(text: []const u8) ?[32]u8 {
-    const t = std.mem.trimEnd(u8, text, " \t\r\n");
+    const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len != 32) return null;
     var token: [32]u8 = undefined;
     for (t, &token) |ch, *out| out.* = switch (ch) {
@@ -646,7 +646,7 @@ test "tokens read from a file are 32 hexadecimal digits" {
     try testing.expectEqualStrings("0123456789abcdef0123456789abcdef", &parseToken("0123456789ABCDEF0123456789abcdef\r\n").?);
     try testing.expectEqual(null, parseToken("0123456789abcdef"));
     try testing.expectEqual(null, parseToken("0123456789abcdef0123456789abcdeg"));
-    try testing.expectEqual(null, parseToken(" 0123456789abcdef0123456789abcdef"));
+    try testing.expectEqual(null, parseToken("0123456789abcdef 0123456789abcdef"));
 }
 
 test "the control interface serves over a real socket" {
