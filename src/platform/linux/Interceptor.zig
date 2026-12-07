@@ -9,13 +9,16 @@ const net = Io.net;
 const linux = std.os.linux;
 const AttachType = linux.BPF.AttachType;
 const engine = @import("engine");
-const mapped_prefix = @import("core").ip.mapped_prefix;
+const Endpoint = @import("core").ip.Endpoint;
 const ebpf = @import("ebpf.zig");
 const programs = @import("programs.zig");
 const dns_sniffer = @import("dns_sniffer.zig");
 const Options = @import("../root.zig").Options;
 
 const log = std.log.scoped(.linux);
+
+/// The programs point connections at the relay's loopback address.
+pub const relay_bind: engine.Relay.Bind = .loopback;
 
 maps: std.enums.EnumArray(Map, linux.fd_t) = .initFill(-1),
 links: std.enums.EnumArray(Hook, linux.fd_t) = .initFill(-1),
@@ -115,10 +118,11 @@ fn load(hook: Hook, values: programs.Values) ebpf.Error!linux.fd_t {
     };
 }
 
-/// Learns host names from every DNS answer on the host until canceled.
-/// Without the right to sniff (CAP_NET_RAW), names are not learned: rules
-/// by name never match and proxies are given addresses.
-pub fn learnNames(io: Io, e: *engine.Engine) Io.Cancelable!void {
+/// Learns host names from every DNS answer on the host until canceled
+/// (interception itself runs in the kernel). Without the right to sniff
+/// (CAP_NET_RAW), names are not learned: rules by name never match and
+/// proxies are given addresses.
+pub fn run(_: *Interceptor, io: Io, e: *engine.Engine) Io.Cancelable!void {
     const socket = dns_sniffer.open() catch |err| {
         log.warn("not learning host names from DNS: {t}", .{err});
         return;
@@ -134,10 +138,8 @@ pub fn origins(self: *Interceptor) engine.Relay.Origins {
 
 fn lookup(ptr: *anyopaque, io: Io, peer: net.IpAddress, exe_buf: []u8) ?engine.Relay.Origin {
     const self: *Interceptor = @ptrCast(@alignCast(ptr));
-    const key: programs.Key = switch (peer) {
-        .ip4 => |a| .{ .addr = mapped_prefix ++ a.bytes, .port = a.port },
-        .ip6 => |a| .{ .addr = a.bytes, .port = a.port },
-    };
+    const e: Endpoint = .of(peer);
+    const key: programs.Key = .{ .addr = e.addr, .port = e.port };
     var o: programs.Origin = undefined;
     const map = self.maps.get(.origins);
     if (!ebpf.lookup(map, &key, &o)) return null;

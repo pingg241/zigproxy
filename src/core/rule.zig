@@ -47,8 +47,7 @@ pub const Flow = struct {
     host: ?[]const u8 = null,
 
     pub fn exeName(f: Flow) []const u8 {
-        const i = std.mem.lastIndexOfAny(u8, f.exe, "/\\") orelse return f.exe;
-        return f.exe[i + 1 ..];
+        return fileName(f.exe);
     }
 };
 
@@ -74,11 +73,7 @@ pub const Rule = struct {
 
     fn matchesProcess(r: Rule, f: Flow) bool {
         if (r.processes.len == 0) return true;
-        for (r.processes) |p| {
-            // A pattern with a path separator is matched against the full path.
-            const subject = if (std.mem.indexOfAny(u8, p, "/\\") != null) f.exe else f.exeName();
-            if (glob.match(p, subject, path_case)) return true;
-        }
+        for (r.processes) |p| if (processMatches(p, f.exe)) return true;
         return false;
     }
 
@@ -105,6 +100,19 @@ pub const Rule = struct {
 };
 
 /// The first enabled rule that matches, by index.
+/// Whether a process pattern names the executable at `exe`: a pattern with
+/// a path separator is matched against the full path, any other against
+/// the file name.
+pub fn processMatches(p: []const u8, exe: []const u8) bool {
+    const subject = if (std.mem.indexOfAny(u8, p, "/\\") != null) exe else fileName(exe);
+    return glob.match(p, subject, path_case);
+}
+
+fn fileName(path: []const u8) []const u8 {
+    const i = std.mem.lastIndexOfAny(u8, path, "/\\") orelse return path;
+    return path[i + 1 ..];
+}
+
 pub fn firstMatch(rules: []const Rule, f: Flow) ?usize {
     for (rules, 0..) |r, i| if (r.matches(f)) return i;
     return null;

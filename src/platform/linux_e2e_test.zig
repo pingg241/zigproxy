@@ -72,7 +72,7 @@ const Fixture = struct {
         };
         f.engine = try .create(testing.allocator, io, config);
         errdefer f.engine.destroy();
-        f.listener = try Relay.listen(io, 0);
+        f.listener = try Relay.listen(io, 0, Interceptor.relay_bind);
         errdefer f.listener.deinit(io);
         f.interceptor = try .init(io, .{
             .relay_port = f.listener.port(),

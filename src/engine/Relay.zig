@@ -40,7 +40,12 @@ pub const Origins = struct {
     }
 };
 
-/// The relay's listening sockets on 127.0.0.1 and, when available, ::1.
+/// Where the relay listens: on loopback, or on every address for platforms
+/// that deliver intercepted connections to the address the application
+/// used (the platform then keeps everyone else out).
+pub const Bind = enum { loopback, any };
+
+/// The relay's listening sockets for IPv4 and, when available, IPv6.
 pub const Listener = struct {
     v4: net.Server,
     v6: ?net.Server,
@@ -56,13 +61,14 @@ pub const Listener = struct {
     }
 };
 
-pub fn listen(io: Io, port: u16) net.IpAddress.ListenError!Listener {
-    const v4_addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+pub fn listen(io: Io, port: u16, bind: Bind) net.IpAddress.ListenError!Listener {
+    const v4_addr: net.IpAddress = .{ .ip4 = if (bind == .any) .unspecified(port) else .loopback(port) };
     var v4 = try v4_addr.listen(io, .{ .reuse_address = true });
     errdefer v4.deinit(io);
-    const v6_addr: net.IpAddress = .{ .ip6 = .loopback(v4.socket.address.getPort()) };
+    const bound = v4.socket.address.getPort();
+    const v6_addr: net.IpAddress = .{ .ip6 = if (bind == .any) .unspecified(bound) else .loopback(bound) };
     const v6 = v6_addr.listen(io, .{ .reuse_address = true }) catch |err| blk: {
-        log.warn("not listening on [::1]: {t}", .{err});
+        log.warn("not listening on IPv6: {t}", .{err});
         break :blk null;
     };
     return .{ .v4 = v4, .v6 = v6 };

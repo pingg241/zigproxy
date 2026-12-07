@@ -12,9 +12,19 @@ pub const Endpoint = struct {
     addr: [16]u8,
     port: u16,
 
+    pub fn of(a: std.Io.net.IpAddress) Endpoint {
+        return switch (a) {
+            .ip4 => |v4| .{ .addr = mapped_prefix ++ v4.bytes, .port = v4.port },
+            .ip6 => |v6| .{ .addr = v6.bytes, .port = v6.port },
+        };
+    }
+
+    pub fn isV4(e: Endpoint) bool {
+        return std.mem.eql(u8, e.addr[0..12], &mapped_prefix);
+    }
+
     pub fn isLoopback(e: Endpoint) bool {
-        const v4 = std.mem.eql(u8, e.addr[0..12], &mapped_prefix);
-        return if (v4) e.addr[12] == 127 else std.mem.eql(u8, &e.addr, &(@as([15]u8, @splat(0)) ++ [_]u8{1}));
+        return if (e.isV4()) e.addr[12] == 127 else std.mem.eql(u8, &e.addr, &(@as([15]u8, @splat(0)) ++ [_]u8{1}));
     }
 };
 
@@ -180,6 +190,35 @@ pub const Packet = struct {
     }
 };
 
+/// Builds into `out` the reset that refuses the connection `syn` opens, as
+/// its destination would send it. `out` needs room for 60 bytes.
+pub fn refuse(syn: Packet, out: []u8) Packet {
+    const header: usize = if (syn.layout.v6) 40 else 20;
+    const len = header + 20;
+    const b = out[0..len];
+    @memset(b, 0);
+    if (syn.layout.v6) {
+        b[0] = 0x60;
+        std.mem.writeInt(u16, b[4..6], 20, .big);
+        b[6] = @backingInt(Protocol.tcp);
+        b[7] = 64;
+    } else {
+        b[0] = 0x45;
+        std.mem.writeInt(u16, b[2..4], @intCast(len), .big);
+        b[8] = 64;
+        b[9] = @backingInt(Protocol.tcp);
+    }
+    const seq = std.mem.readInt(u32, syn.bytes[syn.layout.transport + 4 ..][0..4], .big);
+    std.mem.writeInt(u32, b[header + 8 ..][0..4], seq +% 1, .big);
+    b[header + 12] = 5 << 4;
+    b[header + 13] = @bitCast(TcpFlags{ .rst = true, .ack = true });
+    const p: Packet = .{ .bytes = b, .layout = .{ .v6 = syn.layout.v6, .protocol = .tcp, .transport = header, .payload = len, .len = len } };
+    p.setSrc(syn.dst());
+    p.setDst(syn.src());
+    p.fixChecksums();
+    return p;
+}
+
 /// The Internet checksum (RFC 1071).
 const Sum = struct {
     acc: u64 = 0,
@@ -290,4 +329,18 @@ test "fragments, other protocols and short packets are not parsed" {
     var lying = syn4;
     lying[3] = 0x30; // claims 48 bytes
     try testing.expectEqual(null, Packet.parse(&lying));
+}
+
+test "a SYN is refused with a reset from its destination" {
+    var bytes = syn4;
+    const syn = Packet.parse(&bytes).?;
+    var out: [60]u8 = undefined;
+    const r = refuse(syn, &out);
+    try testing.expectEqual(40, r.bytes.len);
+    try testing.expectEqual(TcpFlags{ .rst = true, .ack = true }, r.tcpFlags());
+    try testing.expectEqual(syn.dst(), r.src());
+    try testing.expectEqual(syn.src(), r.dst());
+    try testing.expectEqual(2, std.mem.readInt(u32, r.bytes[28..32], .big)); // acknowledges the SYN
+    try checksumsHold(r);
+    try testing.expectEqual(r.layout, Packet.parse(r.bytes).?.layout);
 }

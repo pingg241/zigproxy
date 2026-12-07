@@ -54,7 +54,7 @@ const Harness = struct {
         h.engine = try .create(testing.allocator, io, config);
         errdefer h.engine.destroy();
         h.relay = .{ .engine = h.engine, .origins = .{ .ptr = &h.origin, .lookupFn = FixedOrigin.lookup } };
-        h.listener = try Relay.listen(io, 0);
+        h.listener = try Relay.listen(io, 0, .loopback);
         errdefer h.listener.deinit(io);
         h.running = try io.concurrent(Relay.run, .{ &h.relay, io, &h.listener });
     }

@@ -82,6 +82,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ebpf", .root = "src/platform/linux/ebpf.zig", .imports = &.{}, .os = .linux },
         .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .linux },
         .{ .name = "nat", .root = "src/platform/windows/Nat.zig", .imports = &.{.{ .name = "core", .module = core }} },
+        .{ .name = "reflector", .root = "src/platform/windows/Reflector.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
         .{ .name = "e2e-linux", .root = "src/platform/linux_e2e_test.zig", .imports = &.{

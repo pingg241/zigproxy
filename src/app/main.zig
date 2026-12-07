@@ -19,14 +19,15 @@ const log = std.log.scoped(.zigproxy);
 pub const std_options: std.Options = .{ .log_level = .info };
 
 const usage =
-    \\usage: zigproxy run <config.json> [--scope <path>]
+    \\usage: zigproxy run <config.json> [--scope <processes>]
     \\       zigproxy check <config.json>
     \\       zigproxy version
     \\
     \\  run      intercept and route traffic until stopped (Ctrl+C, SIGTERM);
     \\           SIGHUP reloads the configuration
     \\  check    validate a configuration and summarize it
-    \\  --scope  only intercept these processes (Linux: a cgroup v2 directory)
+    \\  --scope  only intercept these processes (Linux: a cgroup v2 directory;
+    \\           Windows: a process name or path pattern, as in rules)
     \\
 ;
 
@@ -105,7 +106,7 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
     };
     defer e.destroy();
 
-    var listener = try Relay.listen(io, port);
+    var listener = try Relay.listen(io, port, Interceptor.relay_bind);
     defer listener.deinit(io);
     var interceptor: Interceptor = try .init(io, .{
         .relay_port = listener.port(),
@@ -119,8 +120,7 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
     try tasks.concurrent(io, Relay.run, .{ &relay, io, &listener });
-    tasks.concurrent(io, Interceptor.learnNames, .{ io, e }) catch
-        log.warn("not learning host names: no concurrency", .{});
+    try tasks.concurrent(io, Interceptor.run, .{ &interceptor, io, e });
     log.info("relaying on port {d}", .{listener.port()});
 
     while (signals.wait(io) == .reload) reload(gpa, io, path, e, &interceptor, port);

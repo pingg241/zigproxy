@@ -3,10 +3,13 @@
 //! the DNS answers applications receive.
 //!
 //! Every platform's `Interceptor` has the same surface:
-//!   init(io, Options) !Interceptor     deinit(*Interceptor)
+//!   relay_bind: Relay.Bind                 where the relay must listen
+//!   init(io, Options) !Interceptor         deinit(*Interceptor)
 //!   origins(*Interceptor) Relay.Origins
 //!   setLoopback(*Interceptor, bool) !void
-//!   learnNames(io, *Engine) Cancelable!void   (runs until canceled)
+//!   run(*Interceptor, io, *Engine) Cancelable!void
+//!       its ongoing work (learning host names; on Windows, also moving
+//!       packets), until canceled
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -20,17 +23,21 @@ pub const Options = struct {
     loopback: bool = false,
     /// Which processes to intercept; null for all. Linux: a cgroup v2
     /// directory, whose processes and their descendants are intercepted.
+    /// Windows: a process pattern, as in rules (a name, or a path).
     scope: ?[]const u8 = null,
 };
 
 pub const Interceptor = switch (builtin.os.tag) {
     .linux => @import("linux/Interceptor.zig"),
+    .windows => @import("windows/Interceptor.zig"),
     else => Unsupported,
 };
 
 /// Keeps the program building on systems whose interceptor is not written
 /// yet; starting one reports that.
 const Unsupported = struct {
+    pub const relay_bind: engine.Relay.Bind = .loopback;
+
     pub fn init(_: std.Io, _: Options) error{Unsupported}!Unsupported {
         return error.Unsupported;
     }
@@ -41,7 +48,7 @@ const Unsupported = struct {
     pub fn setLoopback(_: *Unsupported, _: bool) error{Unsupported}!void {
         return error.Unsupported;
     }
-    pub fn learnNames(_: std.Io, _: *engine.Engine) std.Io.Cancelable!void {}
+    pub fn run(_: *Unsupported, _: std.Io, _: *engine.Engine) std.Io.Cancelable!void {}
 };
 
 test {
