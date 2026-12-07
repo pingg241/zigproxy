@@ -1,0 +1,59 @@
+# Architecture
+
+zigproxy is a redesign in idiomatic Zig, not a port. ProxyBridge (MIT,
+reference snapshot 9525a73) shows *what* the tool must do; how it is done
+here is chosen afresh. This file records decisions once they are settled;
+open questions live in the pull request until then.
+
+## One decision point
+
+Every platform does the same small job: steer an application's connection
+to the local relay and remember where it was going. Everything else (which
+rule matches, which proxy, the handshakes, the byte pump) happens once, in
+portable userspace code shared by all platforms.
+
+```
+ app ──connect()──▶ [platform redirect] ──▶ relay (127.0.0.1:24010)
+                          │ origin: dst, port, pid, exe
+                          ▼
+                   Engine: rules ─▶ direct / block / proxy chain
+                          │
+                          ▼
+                   dial ─▶ SOCKS5 / HTTP CONNECT hops ─▶ destination
+```
+
+| Platform | Redirect | Origin lookup |
+|---|---|---|
+| Linux | cgroup `connect4/6` eBPF rewrites the destination to the relay; programs are assembled in Zig at compile time (no clang, libbpf or BTF) | eBPF map keyed by the relay-side socket; pid from the program, exe from `/proc` |
+| Windows | WinDivert packet reflection, loaded at run time with `std.DynLib` | NAT table keyed by the app's source port; pid from the TCP table |
+| macOS (compile-checked only) | pf `rdr` | `DIOCNATLOOK`, pid via libproc |
+
+## Modules
+
+`core` ← `proto` ← `engine` ← `platform` ← `app`. Each layer only imports
+the ones to its left.
+
+- **core**: addresses as one `u128` (IPv4 mapped), host and port patterns,
+  rules, validated configuration, DNS answer parsing and the name cache.
+  Pure, allocation-free at decision time.
+- **proto**: SOCKS5 and HTTP CONNECT handshakes over any `std.Io.Reader` and
+  `Writer`, so they are tested against fixed buffers. A plain proxy is a
+  chain of one hop; SOCKS5 greeting, auth and request go in one round trip.
+- **engine**: the relay, dialing, the pump, and configuration reload. The
+  configuration is an immutable snapshot swapped under a reference count, so
+  a reload never pauses traffic and in-flight connections keep their rules.
+- **platform**: the per-OS redirect and origin lookup behind one small
+  interface (`Relay.Origins`).
+
+## Timeouts
+
+No socket operation is given a timeout of its own (not every `std.Io`
+implements one; Windows does not). A dial races one timer and the loser is
+canceled; the pump watches for silence and cancels both copies.
+
+## Tests
+
+Every suite is its own test binary and its own build step (`test-<name>`),
+so one failure never hides another; `ci/run-suites.sh` runs them in
+isolation and each test is bounded by a timeout. The relay suite runs real
+sockets end to end against mock SOCKS5 and HTTP proxies.
