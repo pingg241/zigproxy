@@ -97,12 +97,12 @@ fn load(gpa: Allocator, io: Io, path: []const u8, why: ?*Config.Diagnostic) ?Con
     const d = why orelse &diag;
     const json = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch |err| {
         log.err("{s}: {t}", .{ path, err });
-        d.len = (std.fmt.bufPrint(&d.buf, "{s}: {t}", .{ path, err }) catch "").len;
+        d.len = if (std.fmt.bufPrint(&d.buf, "{s}: {t}", .{ path, err })) |m| m.len else |_| 0;
         return null;
     };
     defer gpa.free(json);
     const config = Config.parse(gpa, json, d) catch |err| {
-        if (err != error.InvalidConfig) d.len = (std.fmt.bufPrint(&d.buf, "{t}", .{err}) catch "").len;
+        if (err != error.InvalidConfig) d.len = if (std.fmt.bufPrint(&d.buf, "{t}", .{err})) |m| m.len else |_| 0;
         log.err("{s}: {s}", .{ path, d.message() });
         return null;
     };
@@ -203,7 +203,7 @@ fn reload(gpa: Allocator, io: Io, path: []const u8, e: *Engine, interceptor: *In
         log.info("reloaded {s}", .{path});
         return null;
     }
-    why.len = (std.fmt.bufPrint(&why.buf, "the new configuration could not be applied (see the log)", .{}) catch "").len;
+    why.len = if (std.fmt.bufPrint(&why.buf, "the new configuration could not be applied (see the log)", .{})) |m| m.len else |_| 0;
     return why;
 }
 

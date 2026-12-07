@@ -124,7 +124,7 @@ fn fill(e: *Entry, id: u64, now: i64, info: Info) void {
     switch (info.decision.verdict) {
         .proxy => |p| {
             var buf: [48]u8 = undefined;
-            e.via = .of(if (p.name.len > 0) p.name else std.fmt.bufPrint(&buf, "#{d}", .{p.id}) catch "");
+            e.via = .of(if (p.name.len > 0) p.name else std.fmt.bufPrint(&buf, "#{d}", .{p.id}) catch buf[0..0]);
         },
         else => {},
     }

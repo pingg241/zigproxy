@@ -159,7 +159,7 @@ const Status = enum(u16) {
 };
 
 fn respond(w: *Io.Writer, status: Status, content_type: []const u8, body: []const u8) Io.Writer.Error!void {
-    try w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n", .{ @intFromEnum(status), status.phrase(), content_type, body.len });
+    try w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n", .{ @backingInt(status), status.phrase(), content_type, body.len });
     try w.writeAll("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n" ++
         "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n" ++
         "Connection: close\r\n\r\n");
