@@ -491,7 +491,7 @@ fn row(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell, m: Metric, c
             const failed = cell.failures();
             if (failed > 0) try w.print(" ({d} of {d} runs failed)", .{ failed, cell.len });
             try w.writeAll(" |");
-        } else try w.writeAll(if (cell.len > 0) " all runs failed |" else " — |");
+        } else try w.writeAll(if (cell.len > 0 and cell.failures() == cell.len) " all runs failed |" else " — |");
     }
     try w.writeAll("\n");
 }

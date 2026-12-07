@@ -76,16 +76,8 @@ pub fn main(init: std.process.Init) u8 {
         .@"udp-flood" => udpFlood(io, w, args),
     };
     result catch |err| {
-        std.debug.print("{t}: {t} during {s}: ", .{ args.workload, err, phase });
-        if (last.socks_reply) |code| {
-            std.debug.print("the proxy answered {d}\n", .{code});
-        } else if (last.closed) {
-            std.debug.print("closed by the other end\n", .{});
-        } else if (last.os == Socket.timed_out) {
-            std.debug.print("timed out\n", .{});
-        } else {
-            std.debug.print("OS error {d}\n", .{last.os});
-        }
+        std.debug.print("{t}: ", .{args.workload});
+        explain(err);
         return switch (err) {
             error.OutOfMemory, error.Setup => 2,
             else => 3,
@@ -97,6 +89,20 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 const Error = error{ Setup, Connect, Transfer, OutOfMemory, WriteFailed };
+
+/// Says on stderr what failed, where and why.
+fn explain(err: Error) void {
+    std.debug.print("{t} during {s}: ", .{ err, phase });
+    if (last.socks_reply) |code| {
+        std.debug.print("the proxy answered {d}\n", .{code});
+    } else if (last.closed) {
+        std.debug.print("closed by the other end\n", .{});
+    } else if (last.os == Socket.timed_out) {
+        std.debug.print("timed out\n", .{});
+    } else {
+        std.debug.print("OS error {d}\n", .{last.os});
+    }
+}
 
 /// Where the program was and what the last failed socket call saw, for the
 /// error report. Shared by the streams without locking: when several fail,
@@ -251,12 +257,22 @@ fn hold(io: Io, gpa: std.mem.Allocator, w: *Io.Writer, a: Args) Error!void {
     // As many as get through, up to `count`: how many is the result.
     var through: usize = 0;
     while (opened < sockets.len) {
-        const s = open(a) catch break;
+        const s = open(a) catch |err| {
+            stopped(through, err);
+            break;
+        };
         sockets[opened] = s;
         opened += 1;
-        s.sendAll("x") catch break;
+        phase = "first byte";
+        s.sendAll("x") catch |err| {
+            stopped(through, err);
+            break;
+        };
         var b: [1]u8 = undefined;
-        s.recvExact(&b) catch break;
+        s.recvExact(&b) catch |err| {
+            stopped(through, err);
+            break;
+        };
         through += 1;
     }
     var tell = Io.File.stdout().writer(io, &.{});
@@ -265,6 +281,11 @@ fn hold(io: Io, gpa: std.mem.Allocator, w: *Io.Writer, a: Args) Error!void {
     var in = Io.File.stdin().reader(io, &in_buf);
     _ = in.interface.discardRemaining() catch {};
     try w.print("held={d}", .{through});
+}
+
+fn stopped(through: usize, err: Error) void {
+    std.debug.print("hold: stopped after {d} connections: ", .{through});
+    explain(err);
 }
 
 fn udpRr(io: Io, gpa: std.mem.Allocator, w: *Io.Writer, a: Args) Error!void {
