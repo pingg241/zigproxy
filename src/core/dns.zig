@@ -113,19 +113,27 @@ fn skipName(msg: []const u8, at: usize) ParseError!usize {
     return readName(msg, at, &scratch);
 }
 
-/// Remembers which name each address was looked up by, for as long as the
-/// answer is valid: its TTL, but at least `min_ttl_s`, so a connection made
-/// just after a short-lived answer still gets its name. An address that
-/// answers for two different names while both are valid (a CDN, a shared
-/// host) is ambiguous and maps to no name until both expire, so a rule is
-/// never applied to the wrong site. Holds the newest `capacity` addresses;
-/// when full, the oldest goes. All memory is reserved up front, so learning
-/// a name never allocates.
+/// Remembers which name each address was looked up by. Within the answer's
+/// TTL the name is `fresh`: it may stand in for the address, as the target
+/// given to a proxy. Applications cache answers longer than their TTL
+/// (browsers about a minute), so for at least `grace_s` the name is still
+/// kept, but only as a hint for matching rules; the address stays the
+/// destination. An address that answers for two different names while both
+/// are kept (a CDN, a shared host) is ambiguous and has no name until both
+/// expire, so a rule is never applied to the wrong site. Holds the newest
+/// `capacity` addresses; when full, the oldest goes. All memory is reserved
+/// up front, so learning a name never allocates.
 pub fn NameCache(comptime capacity: u16) type {
     return struct {
         const Self = @This();
 
-        pub const min_ttl_s = 60;
+        pub const grace_s = 60;
+
+        pub const Hint = struct {
+            name: []const u8,
+            /// Within the answer's TTL.
+            fresh: bool,
+        };
 
         mutex: Io.Mutex = .init,
         index: std.AutoArrayHashMapUnmanaged(Ip, u16) = .empty,
@@ -136,8 +144,10 @@ pub fn NameCache(comptime capacity: u16) type {
         const Entry = struct {
             ip: Ip,
             name: Name,
-            /// On the awake clock, in seconds.
-            expires_s: i64,
+            /// On the awake clock, in seconds: the end of the TTL, and of
+            /// the time the name is kept at all.
+            fresh_until_s: i64,
+            kept_until_s: i64,
             ambiguous: bool,
         };
 
@@ -157,7 +167,7 @@ pub fn NameCache(comptime capacity: u16) type {
 
         /// Copies the name for `ip` into `out` (the cache may change after
         /// the lock is released). Null when unknown, expired or ambiguous.
-        pub fn get(self: *Self, io: Io, ip: Ip, out: *Name) ?[]const u8 {
+        pub fn get(self: *Self, io: Io, ip: Ip, out: *Name) ?Hint {
             return self.getAt(io, ip, out, now(io));
         }
 
@@ -173,18 +183,20 @@ pub fn NameCache(comptime capacity: u16) type {
         /// `put` at a given time, on the clock `now` reads.
         pub fn putAt(self: *Self, io: Io, ip: Ip, name: []const u8, ttl_s: u32, now_s: i64) void {
             if (name.len > max_name_len) return;
-            const expires_s = now_s + @max(ttl_s, min_ttl_s);
+            const fresh_until_s = now_s + ttl_s;
+            const kept_until_s = now_s + @max(ttl_s, grace_s);
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
 
             if (self.index.get(ip)) |slot| {
                 const e = &self.slots[slot];
-                if (e.expires_s > now_s) {
+                if (e.kept_until_s > now_s) {
                     e.ambiguous = e.ambiguous or !std.mem.eql(u8, e.name.slice(), name);
-                    e.expires_s = @max(e.expires_s, expires_s);
+                    e.fresh_until_s = @max(e.fresh_until_s, fresh_until_s);
+                    e.kept_until_s = @max(e.kept_until_s, kept_until_s);
                     return;
                 }
-                e.* = entry(ip, name, expires_s);
+                e.* = entry(ip, name, fresh_until_s, kept_until_s);
                 return;
             }
             const slot = if (self.used < capacity) s: {
@@ -197,21 +209,27 @@ pub fn NameCache(comptime capacity: u16) type {
                 break :s s;
             };
             self.index.putAssumeCapacity(ip, slot);
-            self.slots[slot] = entry(ip, name, expires_s);
+            self.slots[slot] = entry(ip, name, fresh_until_s, kept_until_s);
         }
 
         /// `get` at a given time, on the clock `now` reads.
-        pub fn getAt(self: *Self, io: Io, ip: Ip, out: *Name, now_s: i64) ?[]const u8 {
+        pub fn getAt(self: *Self, io: Io, ip: Ip, out: *Name, now_s: i64) ?Hint {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             const e = &self.slots[self.index.get(ip) orelse return null];
-            if (e.ambiguous or e.expires_s <= now_s) return null;
+            if (e.ambiguous or e.kept_until_s <= now_s) return null;
             out.* = e.name;
-            return out.slice();
+            return .{ .name = out.slice(), .fresh = e.fresh_until_s > now_s };
         }
 
-        fn entry(ip: Ip, name: []const u8, expires_s: i64) Entry {
-            var e: Entry = .{ .ip = ip, .name = .{ .len = @intCast(name.len) }, .expires_s = expires_s, .ambiguous = false };
+        fn entry(ip: Ip, name: []const u8, fresh_until_s: i64, kept_until_s: i64) Entry {
+            var e: Entry = .{
+                .ip = ip,
+                .name = .{ .len = @intCast(name.len) },
+                .fresh_until_s = fresh_until_s,
+                .kept_until_s = kept_until_s,
+                .ambiguous = false,
+            };
             @memcpy(e.name.buf[0..name.len], name);
             return e;
         }
@@ -272,6 +290,13 @@ test "fuzz: parsing arbitrary bytes never crashes" {
     }.run, .{ .corpus = &.{&sample_response} });
 }
 
+fn expectHint(expect: ?[]const u8, fresh: bool, got: anytype) !void {
+    if (expect) |name| {
+        try testing.expectEqualStrings(name, got.?.name);
+        try testing.expectEqual(fresh, got.?.fresh);
+    } else try testing.expectEqual(null, got);
+}
+
 test "cache learns, expires and evicts" {
     const io = testing.io;
     var cache: NameCache(2) = try .init(testing.allocator);
@@ -280,18 +305,21 @@ test "cache learns, expires and evicts" {
     const example = pattern.parseIp("93.184.216.34").?;
 
     try testing.expectEqual(@as(usize, 2), cache.learn(io, &sample_response));
-    try testing.expectEqualStrings("www.example.com", cache.get(io, example, &name).?);
+    try expectHint("www.example.com", true, cache.get(io, example, &name));
 
     const t = 1000;
     cache.putAt(io, 1, "one.test", 0, t);
-    try testing.expectEqual(@as(?[]const u8, null), cache.get(io, example, &name)); // oldest went first
-    try testing.expectEqualStrings("one.test", cache.getAt(io, 1, &name, t + 59).?); // a TTL of 0 still lasts a minute
-    try testing.expectEqual(@as(?[]const u8, null), cache.getAt(io, 1, &name, t + 60));
+    try expectHint(null, false, cache.get(io, example, &name)); // oldest went first
+    // A TTL of 0 is never fresh, but the name is kept as a hint for a minute.
+    try expectHint("one.test", false, cache.getAt(io, 1, &name, t));
+    try expectHint("one.test", false, cache.getAt(io, 1, &name, t + 59));
+    try expectHint(null, false, cache.getAt(io, 1, &name, t + 60));
     cache.putAt(io, 1, "uno.test", 300, t + 60); // expired, so simply replaced
-    try testing.expectEqualStrings("uno.test", cache.getAt(io, 1, &name, t + 359).?);
+    try expectHint("uno.test", true, cache.getAt(io, 1, &name, t + 359));
+    try expectHint(null, false, cache.getAt(io, 1, &name, t + 360));
 }
 
-test "an address shared by two live names has no name until both expire" {
+test "an address shared by two kept names has no name until both expire" {
     const io = testing.io;
     var cache: NameCache(4) = try .init(testing.allocator);
     defer cache.deinit(testing.allocator);
@@ -300,10 +328,12 @@ test "an address shared by two live names has no name until both expire" {
 
     cache.putAt(io, 7, "a.test", 100, t);
     cache.putAt(io, 7, "a.test", 100, t + 50); // the same name only refreshes
-    try testing.expectEqualStrings("a.test", cache.getAt(io, 7, &name, t + 149).?);
-    cache.putAt(io, 7, "b.test", 300, t + 60);
-    try testing.expectEqual(@as(?[]const u8, null), cache.getAt(io, 7, &name, t + 61));
-    try testing.expectEqual(@as(?[]const u8, null), cache.getAt(io, 7, &name, t + 359));
-    cache.putAt(io, 7, "b.test", 300, t + 360);
-    try testing.expectEqualStrings("b.test", cache.getAt(io, 7, &name, t + 361).?);
+    try expectHint("a.test", true, cache.getAt(io, 7, &name, t + 149));
+    // b.test arrives while a.test is only a hint: still ambiguous.
+    cache.putAt(io, 7, "a.test", 5, t + 200);
+    cache.putAt(io, 7, "b.test", 300, t + 230);
+    try expectHint(null, false, cache.getAt(io, 7, &name, t + 231));
+    try expectHint(null, false, cache.getAt(io, 7, &name, t + 529));
+    cache.putAt(io, 7, "b.test", 300, t + 530);
+    try expectHint("b.test", true, cache.getAt(io, 7, &name, t + 531));
 }

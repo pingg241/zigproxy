@@ -156,6 +156,38 @@ test "SOCKS5 with credentials, asked by name" {
     try testing.expectEqualStrings(try std.fmt.bufPrint(&expect, "echo.test:{d}", .{h.origin.origin.port}), proxy.lastTarget(io, &target));
 }
 
+test "a name past its TTL chooses the rule; the proxy is given the address" {
+    const io = testing.io;
+    var proxy: mock.Proxy = .{ .kind = .socks5 };
+    var server: mock.Proxy.Running = undefined;
+    try server.start(io, &proxy);
+    defer server.stop();
+
+    var buf: [512]u8 = undefined;
+    var cfg_buf: [1024]u8 = undefined;
+    // Name rule first, then an explicit rule for when no name is known.
+    const cfg = try std.fmt.bufPrint(&cfg_buf,
+        \\{{"proxies":[{s}],"rules":[
+        \\  {{"hosts":["echo.test"],"localhost":true,"action":"proxy"}},
+        \\  {{"processes":["curl"],"localhost":true,"action":"block"}}]}}
+    , .{proxyJson(&buf, 1, "socks5", server.address(), "")});
+    var h: Harness = undefined;
+    try h.start(cfg, "");
+    defer h.stop();
+
+    // No name observed: the name rule cannot match, the fallback blocks.
+    try h.roundTrip("no name", "");
+
+    h.engine.names.put(io, h.origin.origin.dst, "echo.test", 0);
+    try h.roundTrip("stale name", "stale name");
+    var target: [300]u8 = undefined;
+    var expect: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expect, "127.0.0.1:{d}", .{h.origin.origin.port}),
+        proxy.lastTarget(io, &target),
+    );
+}
+
 test "HTTP proxy rejecting credentials" {
     const io = testing.io;
     var proxy: mock.Proxy = .{ .kind = .http, .username = "user", .password = "right" };

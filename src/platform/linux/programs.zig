@@ -37,17 +37,24 @@ pub const Key = extern struct {
     _pad: u16 = 0,
 };
 
+/// What can change while the programs are attached: one map write
+/// switches both programs at once.
+pub const Settings = extern struct {
+    /// 1 to redirect loopback destinations too, else 0.
+    loopback: u32,
+};
+
 pub const Slot = enum {
     /// LRU hash: socket cookie (u64) -> Origin, between connect and SYN.
     pending,
     /// LRU hash: Key -> Origin, until the relay picks it up.
     origins,
+    /// Array of one `Settings`, changed while the programs run.
+    settings,
     /// tgid of the relay, whose connections are never redirected.
     self_tgid,
     /// Relay port, in network order, as the context stores ports.
     relay_port,
-    /// 1 to redirect loopback destinations too, else 0.
-    loopback,
     /// Relay IPv6 address (::1, or ::ffff:127.0.0.1 without IPv6 loopback),
     /// as the four 32-bit words the context stores.
     relay6_0,
@@ -59,7 +66,7 @@ pub const Slot = enum {
 pub const Values = A.Values;
 
 /// Slot values for a relay on `relay_port`, in this process.
-pub fn values(pending: i32, origins: i32, relay_port: u16, relay_v6: bool, loopback: bool) Values {
+pub fn values(pending: i32, origins: i32, settings: i32, relay_port: u16, relay_v6: bool) Values {
     const relay6: [4]u32 = if (relay_v6)
         .{ 0, 0, 0, std.mem.nativeToBig(u32, 1) }
     else
@@ -67,9 +74,9 @@ pub fn values(pending: i32, origins: i32, relay_port: u16, relay_v6: bool, loopb
     return .{
         .pending = pending,
         .origins = origins,
+        .settings = settings,
         .self_tgid = std.os.linux.getpid(),
         .relay_port = std.mem.nativeToBig(u16, relay_port),
-        .loopback = @intFromBool(loopback),
         .relay6_0 = @bitCast(relay6[0]),
         .relay6_1 = @bitCast(relay6[1]),
         .relay6_2 = @bitCast(relay6[2]),
@@ -114,6 +121,7 @@ const loopback4: i32 = @bitCast(std.mem.nativeToBig(u32, 0x7f000001));
 const mapped_word: u32 = std.mem.nativeToBig(u32, 0xffff);
 
 // Stack layout shared by both connect programs.
+const settings_key_at = -40; // u32 0
 const key_at = -32; // u64 socket cookie
 const origin_at = -24; // Origin
 
@@ -150,6 +158,19 @@ const record = [_]A.Op{
     i(.call(.map_update_elem)),
 };
 
+/// For a loopback destination: allow it untouched unless loopback is
+/// redirected. Keeps r6 to r9.
+const check_loopback = [_]A.Op{
+    i(.st(.word, .r10, settings_key_at, 0)),
+    A.map(.r1, .settings),
+    i(.mov(.r2, .r10)),
+    i(.add(.r2, settings_key_at)),
+    i(.call(.map_lookup_elem)),
+    jump(.jeq, .r0, 0, .allow),
+    i(.ldx(.word, .r2, .r0, @offsetOf(Settings, "loopback"))),
+    jump(.jeq, .r2, 0, .allow),
+};
+
 const epilogue = [_]A.Op{
     label(.allow),
     i(.mov(.r0, 1)),
@@ -163,8 +184,8 @@ pub const connect4 = A.assemble(&(prologue ++ [_]A.Op{
     i(.mov(.r2, .r7)),
     i(.alu_and(.r2, 0xff)),
     jump(.jne, .r2, 127, .keep),
-    A.value(.r2, .loopback),
-    jump(.jeq, .r2, 0, .allow),
+} ++ check_loopback ++ [_]A.Op{
+    // Never the relay itself.
     jump(.jne, .r7, loopback4, .keep),
     A.value(.r2, .relay_port),
     jump(.jeq, .r8, .r2, .allow),
@@ -201,8 +222,7 @@ pub const connect6 = A.assemble(&(prologue ++ [_]A.Op{
     jump(.jne, .r3, .r2, .keep),
     jump(.jne, .r5, 127, .keep),
     label(.loopback),
-    A.value(.r2, .loopback),
-    jump(.jeq, .r2, 0, .allow),
+} ++ check_loopback ++ [_]A.Op{
     A.value(.r2, .relay_port),
     jump(.jeq, .r8, .r2, .allow),
     label(.keep),

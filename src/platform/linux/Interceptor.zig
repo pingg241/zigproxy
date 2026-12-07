@@ -16,10 +16,26 @@ const Options = @import("../root.zig").Options;
 
 const log = std.log.scoped(.linux);
 
-pending: linux.fd_t,
-origins_map: linux.fd_t,
-links: std.enums.EnumArray(Hook, linux.fd_t),
-values: programs.Values,
+maps: std.enums.EnumArray(Map, linux.fd_t) = .initFill(-1),
+links: std.enums.EnumArray(Hook, linux.fd_t) = .initFill(-1),
+
+const Map = enum {
+    pending,
+    origins,
+    settings,
+
+    /// Pending entries live only between connect() and the SYN; origins
+    /// until the relay accepts. LRU maps make a burst of abandoned ones
+    /// harmless.
+    fn create(m: Map) ebpf.Error!linux.fd_t {
+        const entries = 16384;
+        return switch (m) {
+            .pending => ebpf.createMap(.lru_hash, u64, programs.Origin, entries),
+            .origins => ebpf.createMap(.lru_hash, programs.Key, programs.Origin, entries),
+            .settings => ebpf.createMap(.array, u32, programs.Settings, 1),
+        };
+    }
+};
 
 const Hook = enum {
     connect4,
@@ -37,10 +53,6 @@ const Hook = enum {
 
 pub const InitError = ebpf.Error || error{ NoCgroup2, CgroupUnavailable };
 
-/// Pending entries live only between connect() and the SYN; origins until
-/// the relay accepts. LRU maps make a burst of abandoned ones harmless.
-const map_entries = 16384;
-
 pub fn init(io: Io, options: Options) InitError!Interceptor {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = options.scope orelse try cgroup2Root(io, &path_buf);
@@ -50,18 +62,13 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     };
     defer _ = linux.close(cgroup);
 
-    var self: Interceptor = .{
-        .pending = try ebpf.createMap(.lru_hash, u64, programs.Origin, map_entries),
-        .origins_map = undefined,
-        .links = .initFill(-1),
-        .values = undefined,
-    };
+    var self: Interceptor = .{};
     errdefer self.deinit();
-    self.origins_map = try ebpf.createMap(.lru_hash, programs.Key, programs.Origin, map_entries);
-    self.values = programs.values(self.pending, self.origins_map, options.relay_port, options.relay_v6, options.loopback);
-
+    try self.createMaps();
+    try self.setLoopback(options.loopback);
+    const values = self.slotValues(options.relay_port, options.relay_v6);
     for (std.enums.values(Hook)) |hook| {
-        const prog = try self.load(hook);
+        const prog = try load(hook, values);
         defer _ = linux.close(prog);
         self.links.set(hook, try ebpf.attach(prog, cgroup, hook.attachType()));
     }
@@ -69,30 +76,35 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     return self;
 }
 
+/// Detaches the programs and frees the maps; safe on a partly built one.
 pub fn deinit(self: *Interceptor) void {
-    for (self.links.values) |fd| if (fd >= 0) {
+    for (self.links.values ++ self.maps.values) |fd| if (fd >= 0) {
         _ = linux.close(fd);
     };
-    _ = linux.close(self.pending);
-    _ = linux.close(self.origins_map);
+    self.* = .{};
 }
 
-/// Starts or stops redirecting loopback destinations, without detaching.
+/// Starts or stops redirecting loopback destinations. One map write, read
+/// by both programs: it takes effect for both or for neither.
 pub fn setLoopback(self: *Interceptor, on: bool) ebpf.Error!void {
-    self.values.loopback = @intFromBool(on);
-    for ([_]Hook{ .connect4, .connect6 }) |hook| {
-        const prog = try self.load(hook);
-        defer _ = linux.close(prog);
-        try ebpf.replace(self.links.get(hook), prog);
-    }
+    const settings: programs.Settings = .{ .loopback = @intFromBool(on) };
+    try ebpf.update(self.maps.get(.settings), &@as(u32, 0), &settings);
 }
 
-fn load(self: *const Interceptor, hook: Hook) ebpf.Error!linux.fd_t {
+fn createMaps(self: *Interceptor) ebpf.Error!void {
+    for (std.enums.values(Map)) |m| self.maps.set(m, try m.create());
+}
+
+fn slotValues(self: *const Interceptor, relay_port: u16, relay_v6: bool) programs.Values {
+    return programs.values(self.maps.get(.pending), self.maps.get(.origins), self.maps.get(.settings), relay_port, relay_v6);
+}
+
+fn load(hook: Hook, values: programs.Values) ebpf.Error!linux.fd_t {
     var verifier_log: [8192]u8 = undefined;
     const prog_type: linux.BPF.ProgType = if (hook == .sockops) .sock_ops else .cgroup_sock_addr;
     const loaded = switch (hook) {
         inline else => |h| load: {
-            const insns = @field(programs, @tagName(h)).link(self.values);
+            const insns = @field(programs, @tagName(h)).link(values);
             break :load ebpf.load(prog_type, h.attachType(), &insns, &verifier_log);
         },
     };
@@ -126,8 +138,9 @@ fn lookup(ptr: *anyopaque, io: Io, peer: net.IpAddress, exe_buf: []u8) ?engine.R
         .ip6 => |a| .{ .addr = a.bytes, .port = a.port },
     };
     var o: programs.Origin = undefined;
-    if (!ebpf.lookup(self.origins_map, &key, &o)) return null;
-    ebpf.delete(self.origins_map, &key);
+    const map = self.maps.get(.origins);
+    if (!ebpf.lookup(map, &key, &o)) return null;
+    ebpf.delete(map, &key);
     return .{
         .dst = std.mem.readInt(u128, &o.addr, .big),
         .port = std.mem.bigToNative(u16, o.port),
@@ -198,15 +211,23 @@ test "finds the cgroup2 mount" {
 
 test "the kernel accepts the programs" {
     if (linux.geteuid() != 0) return error.SkipZigTest;
-    var self: Interceptor = .{
-        .pending = try ebpf.createMap(.lru_hash, u64, programs.Origin, 16),
-        .origins_map = try ebpf.createMap(.lru_hash, programs.Key, programs.Origin, 16),
-        .links = .initFill(-1),
-        .values = undefined,
-    };
+    var self: Interceptor = .{};
     defer self.deinit();
+    try self.createMaps();
     for ([_]bool{ false, true }) |v6| {
-        self.values = programs.values(self.pending, self.origins_map, 24010, v6, v6);
-        for (std.enums.values(Hook)) |hook| _ = linux.close(try self.load(hook));
+        for (std.enums.values(Hook)) |hook| _ = linux.close(try load(hook, self.slotValues(24010, v6)));
+        try self.setLoopback(v6);
+        var settings: programs.Settings = undefined;
+        try testing.expect(ebpf.lookup(self.maps.get(.settings), &@as(u32, 0), &settings));
+        try testing.expectEqual(@intFromBool(v6), settings.loopback);
     }
+}
+
+test "a partly built interceptor is released" {
+    var self: Interceptor = .{};
+    self.deinit(); // nothing created
+    if (linux.geteuid() != 0) return;
+    self.maps.set(.pending, try Map.pending.create());
+    self.deinit(); // the first map only, as when the second fails
+    try testing.expectEqual(@as(linux.fd_t, -1), self.maps.get(.pending));
 }

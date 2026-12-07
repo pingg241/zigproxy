@@ -127,20 +127,57 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
     log.info("stopping", .{});
 }
 
-/// Applies a new configuration to connections made from now on. A broken
-/// one is reported and the running configuration kept.
 fn reload(gpa: Allocator, io: Io, path: []const u8, e: *Engine, interceptor: *Interceptor, port: u16) void {
-    var config = load(gpa, io, path) orelse return log.warn("reload: keeping the running configuration", .{});
+    const config = load(gpa, io, path) orelse return log.warn("reload: keeping the running configuration", .{});
+    if (apply(e, interceptor, config, port)) log.info("reloaded {s}", .{path});
+}
+
+/// Applies a new configuration to connections made from now on, entirely
+/// or not at all: one that cannot be applied is reported, freed, and the
+/// running configuration kept.
+fn apply(e: *Engine, interceptor: anytype, config: Config, port: u16) bool {
     if (config.relay.tcp_port != port) log.warn("reload: the relay port only changes on restart", .{});
-    interceptor.setLoopback(config.usesLoopback()) catch |err| {
-        config.deinit();
-        return log.err("reload: {t}; keeping the running configuration", .{err});
+    const loopback = config.usesLoopback();
+    const staged = e.stage(config) catch |err| {
+        var c = config;
+        c.deinit();
+        log.warn("reload: {t}; keeping the running configuration", .{err});
+        return false;
     };
-    e.reload(config) catch |err| {
-        config.deinit();
-        return log.err("reload: {t}; keeping the running configuration", .{err});
+    // The last step that can fail; committing cannot.
+    interceptor.setLoopback(loopback) catch |err| {
+        e.discard(staged);
+        log.warn("reload: {t}; keeping the running configuration", .{err});
+        return false;
     };
-    log.info("reloaded {s}", .{path});
+    e.commit(staged);
+    return true;
+}
+
+test "a reload applies entirely or not at all" {
+    const t = std.testing;
+    t.log_level = .err;
+    const Fake = struct {
+        fail: bool,
+        loopback: bool = false,
+        fn setLoopback(f: *@This(), on: bool) error{BpfFailed}!void {
+            if (f.fail) return error.BpfFailed;
+            f.loopback = on;
+        }
+    };
+    var diag: Config.Diagnostic = .{};
+    const e = try Engine.create(t.allocator, t.io, try .parse(t.allocator, "{}", &diag));
+    defer e.destroy();
+    const local = "{\"rules\":[{\"action\":\"block\",\"localhost\":true}]}";
+
+    var failing: Fake = .{ .fail = true };
+    try t.expect(!apply(e, &failing, try .parse(t.allocator, local, &diag), 24010));
+    try t.expectEqual(0, e.current.config.rules.len);
+
+    var working: Fake = .{ .fail = false };
+    try t.expect(apply(e, &working, try .parse(t.allocator, local, &diag), 24010));
+    try t.expectEqual(1, e.current.config.rules.len);
+    try t.expect(working.loopback);
 }
 
 test "command line" {

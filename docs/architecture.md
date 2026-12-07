@@ -64,12 +64,22 @@ passed through untranslated, which would bypass the rules.
 
 ## Host names
 
-Names come from DNS answers observed on their way to applications. An
-address keeps its name for the answer's TTL, but at least 60 seconds. An
-address that answers for two different names while both are valid (a CDN,
-shared hosting) has no name until they expire, so a name rule is never
-applied to the wrong site; address rules still apply. A proxy is sent a
-name only when there is one.
+Names come from DNS answers observed on their way to applications, and
+the address the application connected to always stays the fact.
+
+- Within the answer's TTL the name is *fresh*: rules can match it, and a
+  proxy with `send_domain` is given the name instead of the address.
+- For at least 60 seconds after the answer it is kept as a *hint* only:
+  rules can still match it, because applications cache answers longer than
+  their TTL (Chromium keeps system lookups a minute, Java 30 seconds), but
+  the proxy is given the address.
+- An address that answers for two different names while both are kept (a
+  CDN, shared hosting) has no name until they expire.
+
+With no name (never observed, expired, ambiguous, or resolved over an
+encrypted channel), name rules do not match and address rules still do. A
+process whose traffic must not escape a name rule should therefore also
+have an explicit rule for everything else, such as `block` or a proxy.
 
 ## UDP
 

@@ -107,12 +107,13 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     const config = &snap.config;
 
     var name: core.dns.Name = .{};
+    const hint = relay.engine.names.get(io, origin.dst, &name);
     const flow: core.rule.Flow = .{
         .transport = .tcp,
         .dst = origin.dst,
         .port = origin.port,
         .exe = origin.exe,
-        .host = relay.engine.names.get(io, origin.dst, &name),
+        .host = if (hint) |h| h.name else null,
     };
     const decision = config.decide(flow);
     const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict };
@@ -121,7 +122,13 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
 
     var buffer: [proto_head_max]u8 = undefined;
     const timeout: Io.Duration = .fromMilliseconds(config.relay.handshake_timeout_ms);
-    const upstream = dial.dialWithin(io, timeout, decision.verdict, flow, &buffer) catch |err|
+    // A name past its TTL helps choose the rule, but the address the
+    // application connected to stays the destination.
+    var target = flow;
+    if (hint) |h| if (!h.fresh) {
+        target.host = null;
+    };
+    const upstream = dial.dialWithin(io, timeout, decision.verdict, target, &buffer) catch |err|
         return log.warn("{f}: {t}", .{ desc, err });
     defer upstream.stream.close(io);
     log.info("{f}", .{desc});

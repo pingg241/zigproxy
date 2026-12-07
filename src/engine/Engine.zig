@@ -55,15 +55,33 @@ pub fn release(e: *Engine, snap: *Snapshot) void {
     e.gpa.destroy(snap);
 }
 
-/// Takes ownership of `config`; connections already routed keep the old one.
+/// Takes ownership of `config` on success; connections already routed
+/// keep the old one.
 pub fn reload(e: *Engine, config: Config) Allocator.Error!void {
+    e.commit(try e.stage(config));
+}
+
+/// The fallible half of a reload, so a caller can make other changes
+/// between the two and back out with `discard`. Takes ownership of
+/// `config` on success.
+pub fn stage(e: *Engine, config: Config) Allocator.Error!*Snapshot {
     const snap = try e.gpa.create(Snapshot);
     snap.* = .{ .config = config, .refs = .init(1) };
+    return snap;
+}
+
+/// Makes a staged configuration current. Cannot fail.
+pub fn commit(e: *Engine, snap: *Snapshot) void {
     e.mutex.lockUncancelable(e.io);
     const old = e.current;
     e.current = snap;
     e.mutex.unlock(e.io);
     e.release(old);
+}
+
+/// Drops a staged configuration that was never committed.
+pub fn discard(e: *Engine, snap: *Snapshot) void {
+    e.release(snap);
 }
 
 /// Feeds a DNS response observed on its way to an application.

@@ -191,6 +191,14 @@ pub fn lookup(map: linux.fd_t, key: anytype, value: anytype) bool {
     return true;
 }
 
+pub fn update(map: linux.fd_t, key: anytype, value: anytype) Error!void {
+    var attr: BPF.Attr = .{ .map_elem = std.mem.zeroes(BPF.MapElemAttr) };
+    attr.map_elem.map_fd = map;
+    attr.map_elem.key = @intFromPtr(key);
+    attr.map_elem.result = .{ .value = @intFromPtr(value) };
+    _ = try call(.map_update_elem, &attr, @sizeOf(BPF.MapElemAttr));
+}
+
 pub fn delete(map: linux.fd_t, key: anytype) void {
     BPF.map_delete_elem(map, std.mem.asBytes(key)) catch {};
 }

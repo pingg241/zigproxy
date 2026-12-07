@@ -160,6 +160,22 @@ test "a blocked application gets nothing" {
     try f.roundTrip(server.address(), "world", "");
 }
 
+test "loopback interception switches on and off while running" {
+    var echo: mock.Echo = .{ .banner = "hello " };
+    var server: mock.Echo.Running = undefined;
+    try server.start(testing.io, &echo);
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.start(
+        \\{"rules": [{"processes": ["e2e-client"], "localhost": true, "action": "block"}]}
+    );
+    defer f.stop();
+    try f.interceptor.setLoopback(false);
+    try f.roundTrip(server.address(), "world", "hello world"); // not intercepted
+    try f.interceptor.setLoopback(true);
+    try f.roundTrip(server.address(), "world", ""); // intercepted and blocked
+}
+
 test "an intercepted connection goes through a SOCKS5 proxy" {
     const io = testing.io;
     var echo: mock.Echo = .{};
