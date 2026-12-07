@@ -220,7 +220,7 @@ pub const Script = struct {
     const preamble =
         \\$ErrorActionPreference = 'Stop'
         \\$ProgressPreference = 'SilentlyContinue'
-        \\trap { [Console]::Error.WriteLine("$_ ($($_.CategoryInfo.Category))"); exit 1 }
+        \\trap { $m = "$_ ($($_.CategoryInfo.Category) at line $($_.InvocationInfo.ScriptLineNumber))"; [Console]::Error.WriteLine($m); [Console]::Out.WriteLine("error: $m"); exit 1 }
         \\
     ;
     const head = [_][]const u8{ "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand" };
@@ -256,9 +256,11 @@ pub const Script = struct {
         const ran = try std.process.run(gpa, io, .{ .argv = &(head ++ .{encoded}), .create_no_window = true });
         defer gpa.free(ran.stderr);
         if (ran.term != .exited or ran.term.exited != 0) {
-            gpa.free(ran.stdout);
+            defer gpa.free(ran.stdout);
             const said = std.mem.trim(u8, ran.stderr, " \r\n");
-            log.warn("PowerShell failed ({any}): {s}", .{ ran.term, said[0..@min(said.len, 600)] });
+            const out = std.mem.trim(u8, ran.stdout, " \r\n");
+            const last = out[if (std.mem.lastIndexOfScalar(u8, out, '\n')) |i| i + 1 else 0..];
+            log.warn("PowerShell failed ({any}): {s} {s}", .{ ran.term, said[0..@min(said.len, 600)], last });
             return error.PowerShellFailed;
         }
         return ran.stdout;
