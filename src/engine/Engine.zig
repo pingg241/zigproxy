@@ -14,6 +14,7 @@ io: Io,
 mutex: Io.Mutex = .init,
 current: *Snapshot,
 names: Names,
+queries: core.dns.Queries(1024) = .{},
 
 pub const Names = core.dns.NameCache(4096);
 
@@ -55,10 +56,23 @@ pub fn release(e: *Engine, snap: *Snapshot) void {
     e.gpa.destroy(snap);
 }
 
-/// Takes ownership of `config`; connections already routed keep the old one.
+/// Takes ownership of `config` on success; connections already routed
+/// keep the old one.
 pub fn reload(e: *Engine, config: Config) Allocator.Error!void {
+    e.commit(try e.stage(config));
+}
+
+/// The fallible half of a reload, so a caller can make other changes
+/// between the two and back out with `discard`. Takes ownership of
+/// `config` on success.
+pub fn stage(e: *Engine, config: Config) Allocator.Error!*Snapshot {
     const snap = try e.gpa.create(Snapshot);
     snap.* = .{ .config = config, .refs = .init(1) };
+    return snap;
+}
+
+/// Makes a staged configuration current. Cannot fail.
+pub fn commit(e: *Engine, snap: *Snapshot) void {
     e.mutex.lockUncancelable(e.io);
     const old = e.current;
     e.current = snap;
@@ -66,9 +80,25 @@ pub fn reload(e: *Engine, config: Config) Allocator.Error!void {
     e.release(old);
 }
 
-/// Feeds a DNS response observed on its way to an application.
+/// Drops a staged configuration that was never committed.
+pub fn discard(e: *Engine, snap: *Snapshot) void {
+    e.release(snap);
+}
+
+/// Learns from a DNS response that came by a trusted way (through the
+/// relay, from the destination it asked).
 pub fn observeDns(e: *Engine, msg: []const u8) void {
     _ = e.names.learn(e.io, msg);
+}
+
+/// Feeds a UDP packet to or from port 53 seen on the wire: a query is
+/// noted, and an answer learned from only if it answers one.
+pub fn sniffed(e: *Engine, packet: []const u8) void {
+    const d = core.ip.Datagram.of(packet) orelse return;
+    if (d.dst.port == 53)
+        e.queries.sent(e.io, d)
+    else if (d.src.port == 53 and e.queries.answers(e.io, d))
+        e.observeDns(d.payload);
 }
 
 const testing = std.testing;
@@ -85,4 +115,25 @@ test "a reload leaves running connections on their snapshot" {
     try testing.expectEqual(@as(u16, 2), fresh.config.relay.tcp_port);
     e.release(fresh);
     e.release(held); // frees the first configuration (the leak checker verifies)
+}
+
+test "a sniffed answer teaches a name only if its query was seen" {
+    var diag: Config.Diagnostic = .{};
+    const e = try create(testing.allocator, testing.io, try .parse(testing.allocator, "{}", &diag));
+    defer e.destroy();
+    const ip = core.ip;
+    const client: ip.Endpoint = .{ .addr = ip.mapped_prefix ++ [_]u8{ 10, 0, 0, 2 }, .port = 40000 };
+    const server: ip.Endpoint = .{ .addr = ip.mapped_prefix ++ [_]u8{ 1, 1, 1, 1 }, .port = 53 };
+    const question = [_]u8{ 0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1 };
+    const answer = [_]u8{ 0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 'a', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1 } ++
+        [_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9 };
+    var buf: [128]u8 = undefined;
+    var name: core.dns.Name = .{};
+    const addr = core.pattern.ipFromV4(.{ 192, 0, 2, 9 });
+
+    e.sniffed(ip.udp(&buf, server, client, &answer).?.bytes);
+    try testing.expectEqual(null, e.names.get(e.io, addr, &name));
+    e.sniffed(ip.udp(&buf, client, server, &question).?.bytes);
+    e.sniffed(ip.udp(&buf, server, client, &answer).?.bytes);
+    try testing.expectEqualStrings("a.test", e.names.get(e.io, addr, &name).?.name);
 }

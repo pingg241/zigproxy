@@ -34,7 +34,6 @@ const Harness = struct {
     listener: Relay.Listener,
     running: Io.Future(Io.Cancelable!void),
 
-    /// `config` may use `$ECHO` for the echo server's port.
     fn start(h: *Harness, config_json: []const u8, banner: []const u8) !void {
         const io = testing.io;
         h.io = io;
@@ -54,7 +53,7 @@ const Harness = struct {
         h.engine = try .create(testing.allocator, io, config);
         errdefer h.engine.destroy();
         h.relay = .{ .engine = h.engine, .origins = .{ .ptr = &h.origin, .lookupFn = FixedOrigin.lookup } };
-        h.listener = try Relay.listen(io, 0);
+        h.listener = try Relay.listen(io, 0, .loopback);
         errdefer h.listener.deinit(io);
         h.running = try io.concurrent(Relay.run, .{ &h.relay, io, &h.listener });
     }
@@ -104,6 +103,27 @@ test "no rule: direct" {
     try h.roundTrip("hello", "hello");
 }
 
+test "a half-close reaches the destination and the answer comes back" {
+    var h: Harness = undefined;
+    try h.start("{}", "");
+    defer h.stop();
+    h.echo.after_eof = true;
+    const io = h.io;
+    const conn = try h.connect();
+    defer conn.close(io);
+    try @import("stream.zig").writeAll(io, conn, "request");
+    try conn.shutdown(io, .send);
+    var got: [32]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        var data: [1][]u8 = .{got[len..]};
+        const n = try conn.read(io, &data);
+        if (n == 0) break;
+        len += n;
+    }
+    try testing.expectEqualStrings("request", got[0..len]);
+}
+
 test "block rule closes the connection" {
     var h: Harness = undefined;
     try h.start("{\"rules\":[{\"processes\":[\"curl\"],\"localhost\":true,\"action\":\"block\"}]}", "");
@@ -127,12 +147,44 @@ test "SOCKS5 with credentials, asked by name" {
     try h.start(cfg, "");
     defer h.stop();
     proxy.upstream = h.echo_server.address();
-    h.engine.names.put(io, h.origin.origin.dst, "echo.test");
+    h.engine.names.put(io, h.origin.origin.dst, "echo.test", 60);
 
     try h.roundTrip("through socks", "through socks");
     var target: [300]u8 = undefined;
     var expect: [64]u8 = undefined;
     try testing.expectEqualStrings(try std.fmt.bufPrint(&expect, "echo.test:{d}", .{h.origin.origin.port}), proxy.lastTarget(io, &target));
+}
+
+test "a name past its TTL chooses the rule; the proxy is given the address" {
+    const io = testing.io;
+    var proxy: mock.Proxy = .{ .kind = .socks5 };
+    var server: mock.Proxy.Running = undefined;
+    try server.start(io, &proxy);
+    defer server.stop();
+
+    var buf: [512]u8 = undefined;
+    var cfg_buf: [1024]u8 = undefined;
+    // Name rule first, then an explicit rule for when no name is known.
+    const cfg = try std.fmt.bufPrint(&cfg_buf,
+        \\{{"proxies":[{s}],"rules":[
+        \\  {{"hosts":["echo.test"],"localhost":true,"action":"proxy"}},
+        \\  {{"processes":["curl"],"localhost":true,"action":"block"}}]}}
+    , .{proxyJson(&buf, 1, "socks5", server.address(), "")});
+    var h: Harness = undefined;
+    try h.start(cfg, "");
+    defer h.stop();
+
+    // No name observed: the name rule cannot match, the fallback blocks.
+    try h.roundTrip("no name", "");
+
+    h.engine.names.put(io, h.origin.origin.dst, "echo.test", 0);
+    try h.roundTrip("stale name", "stale name");
+    var target: [300]u8 = undefined;
+    var expect: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expect, "127.0.0.1:{d}", .{h.origin.origin.port}),
+        proxy.lastTarget(io, &target),
+    );
 }
 
 test "HTTP proxy rejecting credentials" {
@@ -176,7 +228,7 @@ test "chain HTTP -> SOCKS5, server speaks first, address sent when names are off
     var h: Harness = undefined;
     try h.start(cfg, "220 ready\r\n");
     defer h.stop();
-    h.engine.names.put(io, h.origin.origin.dst, "ignored.test");
+    h.engine.names.put(io, h.origin.origin.dst, "ignored.test", 60);
 
     try h.roundTrip("EHLO", "220 ready\r\nEHLO");
     var target: [300]u8 = undefined;

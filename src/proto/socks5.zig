@@ -1,8 +1,8 @@
 //! SOCKS5 client (RFC 1928, RFC 1929 username/password).
 //!
-//! Only one authentication method is ever offered, so the greeting, the
-//! credentials and the request go out in a single write: one round trip
-//! instead of up to three.
+//! Each phase (method negotiation, authentication, request) is sent only
+//! after the previous one is answered, as RFC 1928 lays out. Pipelining them
+//! saves round trips but strict servers drop such clients.
 
 const std = @import("std");
 const Io = std.Io;
@@ -37,28 +37,28 @@ pub fn associate(r: *Io.Reader, w: *Io.Writer, auth: ?Auth) Error!Bound {
 fn request(r: *Io.Reader, w: *Io.Writer, command: Command, target: Target, auth: ?Auth) Error!Bound {
     const method: Method = if (auth != null) .password else .none;
     try w.writeAll(&.{ version, 1, @backingInt(method) });
+    try w.flush();
+    const choice = try r.takeArray(2);
+    if (choice[0] != version) return error.ProtocolViolation;
+    switch (@as(Method, @fromBackingInt(choice[1]))) {
+        .unacceptable => return error.AuthRejected,
+        else => |m| if (m != method) return error.ProtocolViolation,
+    }
+
     if (auth) |a| {
         try w.writeAll(&.{ 1, @intCast(a.username.len) });
         try w.writeAll(a.username);
         try w.writeByte(@intCast(a.password.len));
         try w.writeAll(a.password);
-    }
-    try w.writeAll(&.{ version, @backingInt(command), 0 });
-    try writeAddress(w, target);
-    try w.flush();
-
-    const choice = try r.takeArray(2);
-    if (choice[0] != version) return error.ProtocolViolation;
-    switch (@as(Method, @fromBackingInt(@intCast(choice[1])))) {
-        .unacceptable => return error.AuthRejected,
-        else => |m| if (m != method) return error.ProtocolViolation,
-    }
-    if (auth != null) {
+        try w.flush();
         const status = try r.takeArray(2);
         if (status[0] != 1) return error.ProtocolViolation;
         if (status[1] != 0) return error.AuthRejected;
     }
 
+    try w.writeAll(&.{ version, @backingInt(command), 0 });
+    try writeAddress(w, target);
+    try w.flush();
     const reply = try r.takeArray(3);
     if (reply[0] != version or reply[2] != 0) return error.ProtocolViolation;
     try replyError(reply[1]);
@@ -140,34 +140,32 @@ pub fn decodeUdp(datagram: []const u8) error{ProtocolViolation}!Datagram {
 
 const testing = std.testing;
 
-fn expectExchange(target: Target, auth: ?Auth, replies: []const u8, sent: []const u8) !Bound {
-    var r: Io.Reader = .fixed(replies);
-    var out: [600]u8 = undefined;
-    var w: Io.Writer = .fixed(&out);
-    const bound = try connect(&r, &w, target, auth);
-    try testing.expectEqualSlices(u8, sent, w.buffered());
-    try testing.expectEqual(@as(usize, 0), r.bufferedLen()); // nothing of the tunnel was eaten
+const Lockstep = @import("Lockstep.zig");
+
+fn expectExchange(target: Target, auth: ?Auth, steps: []const Lockstep.Step) !Bound {
+    var peer: Lockstep = undefined;
+    peer.init(steps);
+    const bound = try connect(&peer.reader, &peer.writer, target, auth);
+    try peer.expectDone();
+    try testing.expectEqual(@as(usize, 0), peer.reader.bufferedLen()); // nothing of the tunnel was eaten
     return bound;
 }
 
-test "connect without authentication, pipelined" {
-    const bound = try expectExchange(
-        .{ .ip = .{ .ip = pattern.parseIp("93.184.216.34").?, .port = 443 } },
-        null,
-        &.{ 5, 0, 5, 0, 0, 1, 10, 0, 0, 1, 0x1f, 0x90 },
-        &.{ 5, 1, 0, 5, 1, 0, 1, 93, 184, 216, 34, 1, 187 },
-    );
+test "connect without authentication, one phase at a time" {
+    const bound = try expectExchange(.{ .ip = .{ .ip = pattern.parseIp("93.184.216.34").?, .port = 443 } }, null, &.{
+        .{ .expect = &.{ 5, 1, 0 }, .reply = &.{ 5, 0 } },
+        .{ .expect = &.{ 5, 1, 0, 1, 93, 184, 216, 34, 1, 187 }, .reply = &.{ 5, 0, 0, 1, 10, 0, 0, 1, 0x1f, 0x90 } },
+    });
     try testing.expectEqual(pattern.parseIp("10.0.0.1").?, bound.ip);
     try testing.expectEqual(@as(u16, 8080), bound.port);
 }
 
 test "connect by name with username and password" {
-    _ = try expectExchange(
-        .{ .name = .{ .host = "a.io", .port = 80 } },
-        .{ .username = "u", .password = "pw" },
-        &([_]u8{ 5, 2, 1, 0, 5, 0, 0, 4 } ++ @as([16]u8, @splat(0)) ++ [_]u8{ 0, 0 }),
-        &.{ 5, 1, 2, 1, 1, 'u', 2, 'p', 'w', 5, 1, 0, 3, 4, 'a', '.', 'i', 'o', 0, 80 },
-    );
+    _ = try expectExchange(.{ .name = .{ .host = "a.io", .port = 80 } }, .{ .username = "u", .password = "pw" }, &.{
+        .{ .expect = &.{ 5, 1, 2 }, .reply = &.{ 5, 2 } },
+        .{ .expect = &.{ 1, 1, 'u', 2, 'p', 'w' }, .reply = &.{ 1, 0 } },
+        .{ .expect = &.{ 5, 1, 0, 3, 4, 'a', '.', 'i', 'o', 0, 80 }, .reply = &([_]u8{ 5, 0, 0, 4 } ++ @as([16]u8, @splat(0)) ++ [_]u8{ 0, 0 }) },
+    });
 }
 
 test "refusals map to errors" {

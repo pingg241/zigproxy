@@ -73,6 +73,7 @@ pub fn open(r: *Io.Reader, w: *Io.Writer, hops: []const Endpoint, target: Target
 test {
     _ = socks5;
     _ = http;
+    _ = @import("Lockstep.zig");
 }
 
 const testing = std.testing;
@@ -91,14 +92,12 @@ test "a chain asks each hop for the next" {
         .{ .kind = .http, .host = "10.0.0.1", .port = 3128 },
         .{ .kind = .socks5, .host = "socks.lan", .port = 1080 },
     };
-    const replies = "HTTP/1.1 200 Connection established\r\n\r\n" ++
-        [_]u8{ 5, 0 } ++ [_]u8{ 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
-    var r: Io.Reader = .fixed(replies);
-    var out: [256]u8 = undefined;
-    var w: Io.Writer = .fixed(&out);
-    try open(&r, &w, &hops, .{ .name = .{ .host = "example.com", .port = 80 } });
-
-    const expected = "CONNECT socks.lan:1080 HTTP/1.1\r\nHost: socks.lan:1080\r\n\r\n" ++
-        [_]u8{ 5, 1, 0 } ++ [_]u8{ 5, 1, 0, 3, 11 } ++ "example.com" ++ [_]u8{ 0, 80 };
-    try testing.expectEqualSlices(u8, expected, w.buffered());
+    var peer: @import("Lockstep.zig") = undefined;
+    peer.init(&.{
+        .{ .expect = "CONNECT socks.lan:1080 HTTP/1.1\r\nHost: socks.lan:1080\r\n\r\n", .reply = "HTTP/1.1 200 Connection established\r\n\r\n" },
+        .{ .expect = &.{ 5, 1, 0 }, .reply = &.{ 5, 0 } },
+        .{ .expect = "\x05\x01\x00\x03\x0bexample.com\x00\x50", .reply = &.{ 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 } },
+    });
+    try open(&peer.reader, &peer.writer, &hops, .{ .name = .{ .host = "example.com", .port = 80 } });
+    try peer.expectDone();
 }

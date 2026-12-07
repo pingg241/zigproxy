@@ -25,6 +25,10 @@ pub const Origin = struct {
     dst: pattern.Ip,
     port: u16,
     pid: u32 = 0,
+    /// For UDP, who holds the sending endpoint, as far as the platform can
+    /// tell (Linux: the socket; Windows: the process). A new holder of an
+    /// endpoint is decided afresh, and the old one's flows end.
+    holder: u64 = 0,
     /// Full path of the executable; "" if unknown.
     exe: []const u8 = "",
 };
@@ -40,7 +44,12 @@ pub const Origins = struct {
     }
 };
 
-/// The relay's listening sockets on 127.0.0.1 and, when available, ::1.
+/// Where the relay listens: on loopback, or on every address for platforms
+/// that deliver intercepted connections to the address the application
+/// used (the platform then keeps everyone else out).
+pub const Bind = enum { loopback, any };
+
+/// The relay's listening sockets for IPv4 and, when available, IPv6.
 pub const Listener = struct {
     v4: net.Server,
     v6: ?net.Server,
@@ -56,13 +65,14 @@ pub const Listener = struct {
     }
 };
 
-pub fn listen(io: Io, port: u16) net.IpAddress.ListenError!Listener {
-    const v4_addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+pub fn listen(io: Io, port: u16, bind: Bind) net.IpAddress.ListenError!Listener {
+    const v4_addr: net.IpAddress = .{ .ip4 = if (bind == .any) .unspecified(port) else .loopback(port) };
     var v4 = try v4_addr.listen(io, .{ .reuse_address = true });
     errdefer v4.deinit(io);
-    const v6_addr: net.IpAddress = .{ .ip6 = .loopback(v4.socket.address.getPort()) };
+    const bound = v4.socket.address.getPort();
+    const v6_addr: net.IpAddress = .{ .ip6 = if (bind == .any) .unspecified(bound) else .loopback(bound) };
     const v6 = v6_addr.listen(io, .{ .reuse_address = true }) catch |err| blk: {
-        log.warn("not listening on [::1]: {t}", .{err});
+        log.warn("not listening on IPv6: {t}", .{err});
         break :blk null;
     };
     return .{ .v4 = v4, .v6 = v6 };
@@ -107,22 +117,29 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     const config = &snap.config;
 
     var name: core.dns.Name = .{};
+    const hint = relay.engine.names.get(io, origin.dst, &name);
     const flow: core.rule.Flow = .{
         .transport = .tcp,
         .dst = origin.dst,
         .port = origin.port,
         .exe = origin.exe,
-        .host = relay.engine.names.get(io, origin.dst, &name),
+        .host = if (hint) |h| h.name else null,
     };
     const decision = config.decide(flow);
-    const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict };
+    const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict, .fallback = decision.fallback };
+
+    if (decision.verdict == .block) return log.info("{f}", .{desc});
 
     var buffer: [proto_head_max]u8 = undefined;
     const timeout: Io.Duration = .fromMilliseconds(config.relay.handshake_timeout_ms);
-    const upstream = dial.dialWithin(io, timeout, decision.verdict, flow, &buffer) catch |err| {
-        if (err == error.Blocked) log.info("{f}", .{desc}) else log.warn("{f}: {t}", .{ desc, err });
-        return;
+    // A name past its TTL helps choose the rule, but the address the
+    // application connected to stays the destination.
+    var target = flow;
+    if (hint) |h| if (!h.fresh) {
+        target.host = null;
     };
+    const upstream = dial.dialWithin(io, timeout, decision.verdict, target, &buffer) catch |err|
+        return log.warn("{f}: {t}", .{ desc, err });
     defer upstream.stream.close(io);
     log.info("{f}", .{desc});
 
@@ -132,20 +149,24 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     log.debug("{f}: closed, {d} bytes sent, {d} received", .{ desc, counters.sent.raw, counters.received.raw });
 }
 
-/// "curl[4242] -> www.example.com:443 (93.184.216.34) via socks"
-const Description = struct {
+/// "curl[4242] -> www.example.com:443 (93.184.216.34) via socks", with
+/// "udp" after the arrow for a UDP flow.
+pub const Description = struct {
     origin: Origin,
     flow: core.rule.Flow,
     verdict: core.Config.Verdict,
+    /// The verdict is the UDP fallback for a proxy that cannot carry UDP.
+    fallback: bool = false,
 
     pub fn format(d: Description, w: *Io.Writer) Io.Writer.Error!void {
         const name = d.flow.exeName();
-        try w.print("{s}[{d}] -> ", .{ if (name.len > 0) name else "?", d.origin.pid });
+        try w.print("{s}[{d}] -> {s}", .{ if (name.len > 0) name else "?", d.origin.pid, if (d.flow.transport == .udp) "udp " else "" });
         if (d.flow.host) |h| try w.print("{s}:{d} ({f})", .{ h, d.flow.port, pattern.fmtIp(d.flow.dst) }) else try w.print("{f}:{d}", .{ pattern.fmtIp(d.flow.dst), d.flow.port });
         switch (d.verdict) {
             .direct => try w.writeAll(" direct"),
             .block => try w.writeAll(" blocked"),
             .proxy => |p| try w.print(" via {s}", .{if (p.name.len > 0) p.name else "proxy"}),
         }
+        if (d.fallback) try w.writeAll(" (its proxy cannot carry UDP)");
     }
 };
