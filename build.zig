@@ -60,16 +60,30 @@ pub fn build(b: *std.Build) void {
         .imports = app_imports,
     });
     // The desktop app: an unprivileged window that drives zigproxy through
-    // the control interface. Windows only, for now.
+    // the control interface. On Windows it uses GDI; on Linux (glibc) it
+    // links the system's X11, cairo and pango, which need their development
+    // packages to build.
     const desktop_imports: []const std.Build.Module.Import = &.{.{ .name = "core", .module = core }};
-    const desktop = b.addExecutable(.{ .name = "zigproxy-app", .root_module = b.createModule(.{
+    const desktop_os = switch (target.result.os.tag) {
+        .windows => true,
+        .linux => target.result.abi.isGnu(),
+        else => false,
+    };
+    const want_desktop = b.option(bool, "desktop", "Build the desktop app (default: on for Windows and glibc Linux)") orelse desktop_os;
+    const desktop_module = b.createModule(.{
         .root_source_file = b.path("src/desktop/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .imports = desktop_imports,
-    }) });
-    desktop.subsystem = .windows;
+        .link_libc = target.result.os.tag == .linux,
+    });
+    if (target.result.os.tag == .linux) {
+        for ([_][]const u8{ "X11", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "glib-2.0" }) |lib|
+            desktop_module.linkSystemLibrary(lib, .{});
+    }
+    const desktop = b.addExecutable(.{ .name = "zigproxy-app", .root_module = desktop_module });
+    if (target.result.os.tag == .windows) desktop.subsystem = .windows;
 
     // Windows needs WinDivert beside the program at run time. Given its
     // directory, it is installed there, and the Windows end-to-end suite
@@ -149,6 +163,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "control", .module = control },
         } },
         .{ .name = "desktop-windows", .root = "src/desktop/win32.zig", .imports = desktop_imports, .os = .windows },
+        .{ .name = "desktop-linux", .root = "src/desktop/x11.zig", .imports = desktop_imports, .os = .linux },
         .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{
             .{ .name = "core", .module = core },
             .{ .name = "engine", .module = engine },
@@ -190,9 +205,12 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&t.step);
     }
     check.dependOn(&exe.step);
-    if (is_windows) {
+    if (want_desktop and desktop_os) {
         b.installArtifact(desktop);
         check.dependOn(&desktop.step);
+        if (target.result.os.tag == .linux) {
+            b.getInstallStep().dependOn(&b.addInstallFile(b.path("dist/linux/zigproxy.desktop"), "share/applications/zigproxy.desktop").step);
+        }
     }
 }
 

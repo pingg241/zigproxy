@@ -168,7 +168,7 @@ pub fn deinit(app: *App) void {
     app.gpa.destroy(app);
 }
 
-fn now(app: *const App) i64 {
+pub fn now(app: *const App) i64 {
     return Io.Clock.real.now(app.io).toMilliseconds();
 }
 

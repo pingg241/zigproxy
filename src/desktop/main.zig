@@ -7,7 +7,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub fn main(init: std.process.Init) !u8 {
-    if (builtin.os.tag == .windows) return @import("win32.zig").run(init.gpa, init.io);
-    std.debug.print("zigproxy-app: the desktop app runs on Windows for now\n", .{});
-    return 1;
+    switch (builtin.os.tag) {
+        .windows => return @import("win32.zig").run(init.gpa, init.io),
+        .linux => return @import("x11.zig").run(init.gpa, init.io),
+        else => {
+            std.debug.print("zigproxy-app: the desktop app runs on Windows and Linux\n", .{});
+            return 1;
+        },
+    }
 }

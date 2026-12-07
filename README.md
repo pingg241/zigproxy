@@ -65,6 +65,24 @@ it.
 | `%LOCALAPPDATA%\zigproxy\control-token`, `control-port` | how the app reaches the running zigproxy |
 | `%LOCALAPPDATA%\zigproxy\zigproxy.log` | zigproxy's log from the last start the app made |
 
+### Desktop app (Linux)
+
+`zigproxy-app`, next to `zigproxy`, is the same window on Linux: an X11
+window (XWayland on Wayland desktops) drawn with cairo and pango. Each start
+asks for administrator rights through `pkexec`, so the desktop's polkit
+agent shows its password prompt; the app itself runs as you. Choosing a
+program and the question when closing while zigproxy runs use `zenity` or
+`kdialog` when one is installed. Building it needs the X11, cairo and
+pango development packages (on Debian and Ubuntu: `libx11-dev
+libcairo2-dev libpango1.0-dev`); `-Ddesktop=false` leaves it out.
+`share/applications/zigproxy.desktop` puts it in the desktop's app list
+when the install prefix is on `PATH`.
+
+| File | Holds |
+|---|---|
+| `~/.config/zigproxy/config.json`, `desktop.txt` | as on Windows |
+| `~/.local/state/zigproxy/control-token`, `control-port`, `zigproxy.log` | as on Windows; the directory is readable by you alone |
+
 The app's pages, drawing and behaviour are platform-neutral and tested
 without a window (`zig build test-desktop-flow`): adding a proxy and a
 rule, starting, a reload changing zigproxy's state, and stopping, against
