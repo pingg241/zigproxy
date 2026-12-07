@@ -10,6 +10,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const linux = std.os.linux;
+const udpPayload = @import("core").ip.udpPayload;
 
 const log = std.log.scoped(.dns);
 
@@ -45,20 +46,8 @@ pub fn run(io: Io, socket: Io.File, context: anytype, comptime learn: fn (@TypeO
                 return;
             },
         };
-        if (payload(buf[0..n])) |msg| learn(context, msg);
+        if (udpPayload(buf[0..n])) |msg| learn(context, msg);
     }
-}
-
-/// The UDP payload of an IPv4 or IPv6 packet, if it has one.
-pub fn payload(packet: []const u8) ?[]const u8 {
-    if (packet.len < 1) return null;
-    const udp_at: usize = switch (packet[0] >> 4) {
-        4 => @as(usize, packet[0] & 0x0f) * 4,
-        6 => 40,
-        else => return null,
-    };
-    if (packet.len < udp_at + 8) return null;
-    return packet[udp_at + 8 ..];
 }
 
 const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
@@ -101,18 +90,6 @@ const filter = [_]Filter{
 
 const testing = std.testing;
 
-test "payload follows the IP header" {
-    var v4: [28 + 3]u8 = @splat(0);
-    v4[0] = 0x45;
-    @memcpy(v4[28..], "dns");
-    try testing.expectEqualStrings("dns", payload(&v4).?);
-    var v6: [48 + 2]u8 = @splat(0);
-    v6[0] = 0x60;
-    @memcpy(v6[48..], "ok");
-    try testing.expectEqualStrings("ok", payload(&v6).?);
-    try testing.expectEqual(null, payload(&.{0x45}));
-}
-
 test "only answers from port 53 get through" {
     if (linux.geteuid() != 0) return error.SkipZigTest;
     const io = testing.io;
@@ -137,6 +114,6 @@ test "only answers from port 53 get through" {
     for (0..2) |_| {
         var data: [1][]u8 = .{&buf};
         const n = try sniffer.readStreaming(io, &data);
-        try testing.expectEqualStrings("answer", payload(buf[0..n]).?);
+        try testing.expectEqualStrings("answer", udpPayload(buf[0..n]).?);
     }
 }

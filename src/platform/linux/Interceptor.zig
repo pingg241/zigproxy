@@ -9,6 +9,7 @@ const net = Io.net;
 const linux = std.os.linux;
 const AttachType = linux.BPF.AttachType;
 const engine = @import("engine");
+const mapped_prefix = @import("core").ip.mapped_prefix;
 const ebpf = @import("ebpf.zig");
 const programs = @import("programs.zig");
 const dns_sniffer = @import("dns_sniffer.zig");
@@ -148,8 +149,6 @@ fn lookup(ptr: *anyopaque, io: Io, peer: net.IpAddress, exe_buf: []u8) ?engine.R
         .exe = exePath(io, o.pid, exe_buf),
     };
 }
-
-const mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
 
 /// The executable behind `pid`, or "" if it already exited.
 fn exePath(io: Io, pid: u32, buf: []u8) []const u8 {

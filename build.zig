@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "rule", .root = "src/core/rule.zig", .imports = &.{} },
         .{ .name = "config", .root = "src/core/Config.zig", .imports = &.{} },
         .{ .name = "dns", .root = "src/core/dns.zig", .imports = &.{} },
+        .{ .name = "ip", .root = "src/core/ip.zig", .imports = &.{} },
         .{ .name = "proto", .root = "src/proto/root.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "engine", .root = "src/engine/root.zig", .imports = engine_imports },
         .{ .name = "relay", .root = "src/engine/relay_test.zig", .imports = &.{
@@ -79,7 +80,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mock", .module = mock },
         } },
         .{ .name = "ebpf", .root = "src/platform/linux/ebpf.zig", .imports = &.{}, .os = .linux },
-        .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{}, .os = .linux },
+        .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .linux },
+        .{ .name = "nat", .root = "src/platform/windows/Nat.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
         .{ .name = "e2e-linux", .root = "src/platform/linux_e2e_test.zig", .imports = &.{
