@@ -110,6 +110,7 @@ const Fixture = struct {
     interceptor: Interceptor,
     gate: Gate,
     relay: Relay,
+    datagrams: Interceptor.UdpRelay,
     tasks: Io.Group,
 
     /// `config` may use `$P` for a mock proxy's port.
@@ -138,19 +139,22 @@ const Fixture = struct {
         errdefer f.interceptor.deinit(io);
         f.gate = .{ .inner = f.interceptor.origins() };
         f.relay = .{ .engine = f.engine, .origins = .{ .ptr = &f.gate, .lookupFn = Gate.lookup } };
+        f.datagrams = .init(testing.allocator, f.engine, f.interceptor.replies());
+        errdefer f.datagrams.deinit(io);
         f.tasks = .init;
         errdefer f.tasks.cancel(io);
         try f.tasks.concurrent(io, Relay.run, .{ &f.relay, io, &f.listener });
-        try f.tasks.concurrent(io, intercept, .{ &f.interceptor, io, f.engine });
+        try f.tasks.concurrent(io, intercept, .{ &f.interceptor, io, f.engine, &f.datagrams });
     }
 
     /// A failure has already been logged as an error, which fails the test.
-    fn intercept(it: *Interceptor, io: Io, e: *engine.Engine) Io.Cancelable!void {
-        it.run(io, e) catch |err| if (err == error.Canceled) return error.Canceled;
+    fn intercept(it: *Interceptor, io: Io, e: *engine.Engine, datagrams: *Interceptor.UdpRelay) Io.Cancelable!void {
+        it.run(io, e, datagrams) catch |err| if (err == error.Canceled) return error.Canceled;
     }
 
     fn stop(f: *Fixture) void {
         f.tasks.cancel(f.io);
+        f.datagrams.deinit(f.io);
         f.interceptor.deinit(f.io);
         f.listener.deinit(f.io);
         f.engine.destroy();
@@ -184,7 +188,20 @@ const Fixture = struct {
         var out: [256]u8 = undefined;
         try testing.expectEqualStrings(expect, try f.finish(&child, &out));
     }
+
+    /// As `roundTrip`, by one datagram each way.
+    fn exchange(f: *Fixture, dst: net.IpAddress, msg: []const u8, expect: []const u8) !void {
+        if (!udp_intercepted) return error.SkipZigTest;
+        var bufs: [2][64]u8 = undefined;
+        const argv = [_][]const u8{ client_path, "udp", f.scope.arg(), ip(&bufs[0], dst), port(&bufs[1], dst), msg };
+        var child = try std.process.spawn(f.io, .{ .argv = &argv, .stdin = .ignore, .stdout = .pipe, .stderr = .inherit });
+        var out: [256]u8 = undefined;
+        try testing.expectEqualStrings(expect, try f.finish(&child, &out));
+    }
 };
+
+/// Linux carries UDP from milestone 5 on.
+const udp_intercepted = builtin.os.tag == .windows;
 
 fn ip(buf: []u8, a: net.IpAddress) []const u8 {
     const b = a.ip4.bytes;
@@ -319,6 +336,86 @@ test "two connections from the same local port on different addresses are kept a
     var out_b: [64]u8 = undefined;
     try testing.expectEqualStrings("one:a", try f.finish(&child_a, &out_a));
     try testing.expectEqualStrings("two:b", try f.finish(&child_b, &out_b));
+}
+
+test "an intercepted datagram reaches its destination directly, and the answer comes back" {
+    var echo: mock.UdpEcho = .{ .banner = "hello " };
+    var server: mock.UdpEcho.Running = undefined;
+    try server.start(testing.io, &echo);
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.start(rules_for_client);
+    defer f.stop();
+    try f.exchange(server.address(), "world", "hello world");
+}
+
+test "a blocked application's datagrams go nowhere" {
+    var echo: mock.UdpEcho = .{};
+    var server: mock.UdpEcho.Running = undefined;
+    try server.start(testing.io, &echo);
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.start(
+        \\{"rules": [{"processes": ["e2e-client*"], "localhost": true, "action": "block"}]}
+    );
+    defer f.stop();
+    try f.exchange(server.address(), "world", "");
+    try testing.expectEqual(0, echo.received.load(.monotonic));
+}
+
+test "an intercepted datagram goes through a SOCKS5 UDP association" {
+    const io = testing.io;
+    var echo: mock.UdpEcho = .{ .banner = "near:" };
+    var server: mock.UdpEcho.Running = undefined;
+    try server.start(io, &echo);
+    defer server.stop();
+    var proxy: mock.Proxy = .{ .kind = .socks5 };
+    var proxy_server: mock.Proxy.Running = undefined;
+    try proxy_server.start(io, &proxy);
+    defer proxy_server.stop();
+
+    var buf: [256]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf,
+        \\{{"proxies": [{{"id": 1, "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
+        \\  "rules": [{{"processes": ["e2e-client*"], "localhost": true, "action": "proxy"}}]}}
+    , .{proxy_server.address().getPort()});
+    var f: Fixture = undefined;
+    try f.start(config);
+    defer f.stop();
+    try f.exchange(server.address(), "x", "near:x");
+    var target: [64]u8 = undefined;
+    var expect: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expect, "127.0.0.1:{d}", .{server.address().getPort()}),
+        proxy.lastTarget(io, &target),
+    );
+}
+
+test "a datagram to a remote address goes through a SOCKS5 proxy, and the answer arrives as if from there" {
+    // Nothing answers at this address (TEST-NET-3): the proxy sends every
+    // datagram to the echo server, so only interception can answer.
+    const io = testing.io;
+    var echo: mock.UdpEcho = .{ .banner = "far:" };
+    var server: mock.UdpEcho.Running = undefined;
+    try server.start(io, &echo);
+    defer server.stop();
+    var proxy: mock.Proxy = .{ .kind = .socks5, .upstream = server.address() };
+    var proxy_server: mock.Proxy.Running = undefined;
+    try proxy_server.start(io, &proxy);
+    defer proxy_server.stop();
+
+    var buf: [256]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf,
+        \\{{"proxies": [{{"id": 1, "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
+        \\  "rules": [{{"processes": ["e2e-client*"], "action": "proxy"}}]}}
+    , .{proxy_server.address().getPort()});
+    var f: Fixture = undefined;
+    try f.start(config);
+    defer f.stop();
+    const far: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 7 }, .port = 53 } };
+    try f.exchange(far, "x", "far:x");
+    var target: [64]u8 = undefined;
+    try testing.expectEqualStrings("203.0.113.7:53", proxy.lastTarget(io, &target));
 }
 
 test "the firewall rule lasts only while interception runs" {

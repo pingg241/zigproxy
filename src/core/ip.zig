@@ -133,6 +133,12 @@ pub const Packet = struct {
         return p.bytes[p.layout.payload..];
     }
 
+    /// Whether more of the datagram follows in other fragments (IPv4; an
+    /// IPv6 fragment is not parsed at all).
+    pub fn isFragment(p: Packet) bool {
+        return !p.layout.v6 and p.bytes[6] & 0x20 != 0;
+    }
+
     const Side = enum { src, dst };
 
     fn addrAt(p: Packet, side: Side) usize {
@@ -193,30 +199,52 @@ pub const Packet = struct {
 /// Builds into `out` the reset that refuses the connection `syn` opens, as
 /// its destination would send it. `out` needs room for 60 bytes.
 pub fn refuse(syn: Packet, out: []u8) Packet {
-    const header: usize = if (syn.layout.v6) 40 else 20;
-    const len = header + 20;
+    const p = build(out, syn.layout.v6, .tcp, 20, 0).?;
+    const seq = std.mem.readInt(u32, syn.bytes[syn.layout.transport + 4 ..][0..4], .big);
+    const tcp = p.bytes[p.layout.transport..];
+    std.mem.writeInt(u32, tcp[8..12], seq +% 1, .big);
+    tcp[12] = 5 << 4;
+    tcp[13] = @bitCast(TcpFlags{ .rst = true, .ack = true });
+    p.setSrc(syn.dst());
+    p.setDst(syn.src());
+    p.fixChecksums();
+    return p;
+}
+
+/// Builds into `out` a UDP datagram from `src` to `dst`, which must both be
+/// IPv4 or both IPv6. Null if it does not fit in `out` or in one packet.
+pub fn udp(out: []u8, src: Endpoint, dst: Endpoint, data: []const u8) ?Packet {
+    std.debug.assert(src.isV4() == dst.isV4());
+    const p = build(out, !src.isV4(), .udp, 8, data.len) orelse return null;
+    std.mem.writeInt(u16, p.bytes[p.layout.transport + 4 ..][0..2], @intCast(8 + data.len), .big);
+    @memcpy(p.payload(), data);
+    p.setSrc(src);
+    p.setDst(dst);
+    p.fixChecksums();
+    return p;
+}
+
+/// A new packet in `out`: its IP header, and a zeroed transport header of
+/// `header` bytes before `data_len` bytes of payload.
+fn build(out: []u8, v6: bool, protocol: Protocol, header: usize, data_len: usize) ?Packet {
+    const ip_len: usize = if (v6) 40 else 20;
+    const len = ip_len + header + data_len;
+    // An IPv4 length counts the whole packet; an IPv6 one, what follows its header.
+    if (len > out.len or (if (v6) len - ip_len else len) > std.math.maxInt(u16)) return null;
     const b = out[0..len];
-    @memset(b, 0);
-    if (syn.layout.v6) {
+    @memset(b[0 .. ip_len + header], 0);
+    if (v6) {
         b[0] = 0x60;
-        std.mem.writeInt(u16, b[4..6], 20, .big);
-        b[6] = @backingInt(Protocol.tcp);
+        std.mem.writeInt(u16, b[4..6], @intCast(len - ip_len), .big);
+        b[6] = @backingInt(protocol);
         b[7] = 64;
     } else {
         b[0] = 0x45;
         std.mem.writeInt(u16, b[2..4], @intCast(len), .big);
         b[8] = 64;
-        b[9] = @backingInt(Protocol.tcp);
+        b[9] = @backingInt(protocol);
     }
-    const seq = std.mem.readInt(u32, syn.bytes[syn.layout.transport + 4 ..][0..4], .big);
-    std.mem.writeInt(u32, b[header + 8 ..][0..4], seq +% 1, .big);
-    b[header + 12] = 5 << 4;
-    b[header + 13] = @bitCast(TcpFlags{ .rst = true, .ack = true });
-    const p: Packet = .{ .bytes = b, .layout = .{ .v6 = syn.layout.v6, .protocol = .tcp, .transport = header, .payload = len, .len = len } };
-    p.setSrc(syn.dst());
-    p.setDst(syn.src());
-    p.fixChecksums();
-    return p;
+    return .{ .bytes = b, .layout = .{ .v6 = v6, .protocol = protocol, .transport = ip_len, .payload = ip_len + header, .len = len } };
 }
 
 /// The Internet checksum (RFC 1071).
@@ -343,4 +371,26 @@ test "a SYN is refused with a reset from its destination" {
     try testing.expectEqual(2, std.mem.readInt(u32, r.bytes[28..32], .big)); // acknowledges the SYN
     try checksumsHold(r);
     try testing.expectEqual(r.layout, Packet.parse(r.bytes).?.layout);
+}
+
+test "UDP datagrams are built either way round" {
+    var out: [64]u8 = undefined;
+    const a: Endpoint = .{ .addr = mapped_prefix ++ [_]u8{ 10, 0, 0, 2 }, .port = 5000 };
+    const b: Endpoint = .{ .addr = mapped_prefix ++ [_]u8{ 1, 1, 1, 1 }, .port = 53 };
+    const p = udp(&out, b, a, "answer").?;
+    try testing.expectEqual(b, p.src());
+    try testing.expectEqual(a, p.dst());
+    try testing.expectEqualStrings("answer", udpPayload(p.bytes).?);
+    try checksumsHold(p);
+    try testing.expectEqual(p.layout, Packet.parse(p.bytes).?.layout);
+    try testing.expect(!p.isFragment());
+
+    var one: [16]u8 = @splat(0);
+    one[15] = 1;
+    const v6 = udp(&out, .{ .addr = one, .port = 53 }, .{ .addr = one, .port = 5000 }, "x").?;
+    try testing.expectEqual(49, v6.bytes.len);
+    try checksumsHold(v6);
+    try testing.expectEqual(v6.layout, Packet.parse(v6.bytes).?.layout);
+
+    try testing.expectEqual(null, udp(out[0..30], b, a, "answer")); // no room
 }

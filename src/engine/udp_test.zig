@@ -9,7 +9,8 @@ const testing = std.testing;
 const core = @import("core");
 const mock = @import("mock");
 const Engine = @import("Engine.zig");
-const UdpRelay = @import("UdpRelay.zig");
+/// The test's route is a number, to check that it comes back with replies.
+const UdpRelay = @import("UdpRelay.zig").UdpRelay(u32);
 
 const pattern = core.pattern;
 
@@ -20,6 +21,7 @@ const Collected = struct {
     replies: [16]Reply = undefined,
 
     const Reply = struct {
+        route: u32,
         app: net.IpAddress,
         peer: net.IpAddress,
         bytes: [64]u8,
@@ -30,13 +32,13 @@ const Collected = struct {
         }
     };
 
-    fn send(ptr: *anyopaque, io: Io, app: net.IpAddress, peer: net.IpAddress, payload: []const u8) void {
+    fn send(ptr: *anyopaque, io: Io, route: u32, app: net.IpAddress, peer: net.IpAddress, payload: []const u8) void {
         const c: *Collected = @ptrCast(@alignCast(ptr));
         c.mutex.lockUncancelable(io);
         defer c.mutex.unlock(io);
         const n = c.count.load(.monotonic);
         if (n == c.replies.len) return;
-        c.replies[n] = .{ .app = app, .peer = peer, .bytes = undefined, .len = @min(payload.len, 64) };
+        c.replies[n] = .{ .route = route, .app = app, .peer = peer, .bytes = undefined, .len = @min(payload.len, 64) };
         @memcpy(c.replies[n].bytes[0..c.replies[n].len], payload[0..c.replies[n].len]);
         c.count.store(n + 1, .release);
         io.futexWake(u32, &c.count.raw, std.math.maxInt(u32));
@@ -106,7 +108,7 @@ const Harness = struct {
 
     fn sendTo(h: *Harness, app_port: u16, dst: net.IpAddress, payload: []const u8) void {
         const app: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = app_port } };
-        h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 7, .exe = "/usr/bin/dig" }, payload);
+        h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 7, .exe = "/usr/bin/dig" }, app_port, payload);
     }
 
     fn sessions(h: *Harness) usize {
@@ -147,6 +149,7 @@ test "a direct flow is answered by the destination" {
     h.send(5000, "ping");
     const r = try h.expectReply(0, 5000, "re:ping");
     try testing.expect(r.peer.eql(&h.echo_server.address()));
+    try testing.expectEqual(@as(u32, 5000), r.route); // as the platform noted it
 }
 
 test "flows from different application ports stay apart" {
@@ -249,7 +252,7 @@ test "a hung proxy holds up neither the caller nor other flows" {
     for (0..20) |_| h.send(5000, "stuck"); // its session waits on the handshake
     const app: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 5001 } };
     const dst = h.echo_server.address();
-    h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 8, .exe = "/usr/bin/nc" }, "kept");
+    h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 8, .exe = "/usr/bin/nc" }, 5001, "kept");
     try testing.expect(Io.Clock.awake.now(h.io).toMilliseconds() - before < 500);
     const r = h.collected.wait(h.io, 0, 2000) orelse return error.NoReply; // well within the 10 s handshake
     try testing.expectEqualStrings("re:kept", r.data());
@@ -301,7 +304,7 @@ test "a proxy that cannot be reached loses only its own flow" {
     // Another application's flow (the second rule) is unaffected.
     const app: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 5001 } };
     const dst = h.echo_server.address();
-    h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 8, .exe = "/usr/bin/nc" }, "kept");
+    h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 8, .exe = "/usr/bin/nc" }, 5001, "kept");
     _ = try h.expectReply(0, 5001, "re:kept");
     try h.waitForSessions(1);
 }

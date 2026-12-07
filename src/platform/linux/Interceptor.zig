@@ -118,11 +118,21 @@ fn load(hook: Hook, values: programs.Values) ebpf.Error!linux.fd_t {
     };
 }
 
+/// Not carried yet on Linux: datagrams go out as they were.
+pub const UdpRoute = void;
+pub const UdpRelay = engine.UdpRelay(UdpRoute);
+
+pub fn replies(self: *Interceptor) UdpRelay.Replies {
+    return .{ .ptr = self, .sendFn = struct {
+        fn send(_: *anyopaque, _: Io, _: UdpRoute, _: std.Io.net.IpAddress, _: std.Io.net.IpAddress, _: []const u8) void {}
+    }.send };
+}
+
 /// Learns host names from every DNS answer on the host until canceled
 /// (interception itself runs in the kernel). Without the right to sniff
 /// (CAP_NET_RAW), names are not learned: rules by name never match and
 /// proxies are given addresses.
-pub fn run(_: *Interceptor, io: Io, e: *engine.Engine) Io.Cancelable!void {
+pub fn run(_: *Interceptor, io: Io, e: *engine.Engine, _: *UdpRelay) Io.Cancelable!void {
     const socket = dns_sniffer.open() catch |err| {
         log.warn("not learning host names from DNS: {t}", .{err});
         return;

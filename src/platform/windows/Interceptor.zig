@@ -1,6 +1,8 @@
-//! Windows interception: WinDivert diverts outbound TCP to this process,
-//! and `Reflector` steers each new connection through the relay. Host names
-//! are learned from DNS answers sniffed by a second, read-only handle.
+//! Windows interception: WinDivert diverts outbound TCP and UDP to this
+//! process. `Reflector` steers each new TCP connection through the relay;
+//! datagrams go to the UDP relay, whose replies are injected as if they had
+//! arrived. Host names are learned from DNS answers sniffed by a second,
+//! read-only handle.
 
 const Interceptor = @This();
 
@@ -15,6 +17,7 @@ const Reflector = @import("Reflector.zig");
 const Nat = @import("Nat.zig");
 const owners = @import("owners.zig");
 const firewall = @import("firewall.zig");
+const udp = @import("udp.zig");
 const Options = @import("../root.zig").Options;
 
 const log = std.log.scoped(.windows);
@@ -26,17 +29,26 @@ pub const relay_bind: engine.Relay.Bind = .any;
 /// Large, long-lived and allocated once.
 const gpa = std.heap.page_allocator;
 
+/// How a reply reaches an application: the way its datagram left.
+pub const UdpRoute = struct { if_idx: u32, sub_if_idx: u32, loopback: bool };
+pub const UdpRelay = engine.UdpRelay(UdpRoute);
+
 divert: WinDivert.Handle,
 dns: ?WinDivert.Handle,
 /// Guards `reflector` and `table` between the packet loop and the relay.
 mutex: Io.Mutex = .init,
 reflector: Reflector,
 table: owners.Table,
+/// Only the packet loop uses it.
+udp_owners: udp.Owners = .{},
+/// Guards the third buffer, where replies are built.
+reply_mutex: Io.Mutex = .init,
 loopback: std.atomic.Value(bool),
 /// Only processes this pattern names are intercepted, if set.
 scope: ?[]const u8,
 self_pid: u32,
-buffers: *[2][WinDivert.mtu_max]u8,
+/// For the packet loop, the DNS sniffer and replies.
+buffers: *[3][WinDivert.mtu_max]u8,
 /// Set when packets can no longer be moved.
 failed: Io.Event = .unset,
 /// Lets reflected connections past Windows Firewall, if it could be added.
@@ -47,15 +59,15 @@ pub const RunError = error{InterceptionFailed} || Io.Cancelable;
 
 pub fn init(io: Io, options: Options) InitError!Interceptor {
     const lib = try WinDivert.load();
-    const buffers = try gpa.create([2][WinDivert.mtu_max]u8);
+    const buffers = try gpa.create([3][WinDivert.mtu_max]u8);
     errdefer gpa.destroy(buffers);
     var nat: Nat = try .init(gpa, .{});
     errdefer nat.deinit(gpa);
 
-    // Outbound TCP, and anything arriving for the relay. Packets this
+    // Outbound TCP and UDP, and TCP arriving for the relay. Packets this
     // program injects are never diverted again.
-    var filter_buf: [96]u8 = undefined;
-    const filter = std.fmt.bufPrintSentinel(&filter_buf, "not impostor and tcp and (outbound or tcp.DstPort == {d})", .{options.relay_port}, 0) catch unreachable;
+    var filter_buf: [128]u8 = undefined;
+    const filter = std.fmt.bufPrintSentinel(&filter_buf, "not impostor and ((tcp and (outbound or tcp.DstPort == {d})) or (udp and outbound))", .{options.relay_port}, 0) catch unreachable;
     const divert = try lib.open(filter, .network, 0, .{});
     // From here on every outbound TCP packet waits for `run`. Only now,
     // with the filter keeping out what was not reflected, is the relay
@@ -86,6 +98,7 @@ pub fn deinit(it: *Interceptor, io: Io) void {
     if (it.dns) |d| d.close();
     it.reflector.nat.deinit(gpa);
     it.table.deinit();
+    it.udp_owners.deinit(gpa);
     gpa.destroy(it.buffers);
     it.* = undefined;
 }
@@ -94,10 +107,10 @@ pub fn setLoopback(it: *Interceptor, on: bool) error{}!void {
     it.loopback.store(on, .monotonic);
 }
 
-/// Moves packets, and learns host names, until canceled. Fails if packets
-/// can no longer be moved: traffic then flows uninspected, so the caller
-/// must not go on as if it were protected.
-pub fn run(it: *Interceptor, io: Io, e: *engine.Engine) RunError!void {
+/// Moves packets, handing datagrams to `datagrams`, and learns host names,
+/// until canceled. Fails if packets can no longer be moved: traffic then
+/// flows uninspected, so the caller must not go on as if it were protected.
+pub fn run(it: *Interceptor, io: Io, e: *engine.Engine, datagrams: *UdpRelay) RunError!void {
     var loops: Io.Group = .init;
     defer loops.cancel(io);
     // The loops block in the driver, out of reach of cancelation: shutting
@@ -106,7 +119,7 @@ pub fn run(it: *Interceptor, io: Io, e: *engine.Engine) RunError!void {
         it.divert.shutdown();
         if (it.dns) |d| d.shutdown();
     }
-    loops.concurrent(io, divertLoop, .{ it, io }) catch {
+    loops.concurrent(io, divertLoop, .{ it, io, datagrams }) catch {
         log.err("cannot move packets: no concurrency", .{});
         return error.InterceptionFailed;
     };
@@ -116,7 +129,7 @@ pub fn run(it: *Interceptor, io: Io, e: *engine.Engine) RunError!void {
     return error.InterceptionFailed;
 }
 
-fn divertLoop(it: *Interceptor, io: Io) void {
+fn divertLoop(it: *Interceptor, io: Io, datagrams: *UdpRelay) void {
     var reset: [60]u8 = undefined;
     while (true) {
         var addr: WinDivert.Address = undefined;
@@ -131,11 +144,15 @@ fn divertLoop(it: *Interceptor, io: Io) void {
             it.send(bytes, &addr);
             continue;
         };
+        const now = Io.Clock.awake.now(io).toSeconds();
+        const seen: Reflector.Seen = .{ .outbound = addr.bits.outbound, .loopback = addr.bits.loopback };
+        if (p.protocol() == .udp) {
+            it.carry(io, now, p, seen, &addr, datagrams);
+            continue;
+        }
         const verdict = verdict: {
             it.mutex.lockUncancelable(io);
             defer it.mutex.unlock(io);
-            const now = Io.Clock.awake.now(io).toSeconds();
-            const seen: Reflector.Seen = .{ .outbound = addr.bits.outbound, .loopback = addr.bits.loopback };
             break :verdict it.reflector.divert(now, p, seen, it.loopback.load(.monotonic), it);
         };
         switch (verdict) {
@@ -151,6 +168,72 @@ fn divertLoop(it: *Interceptor, io: Io) void {
             },
         }
     }
+}
+
+/// Hands a datagram to the UDP relay in place of sending it, unless it is
+/// not one to carry or its sender is not intercepted.
+fn carry(it: *Interceptor, io: Io, now: i64, p: ip.Packet, seen: Reflector.Seen, addr: *const WinDivert.Address, datagrams: *UdpRelay) void {
+    if (!udp.wanted(p, seen, it.loopback.load(.monotonic))) return it.send(p.bytes, addr);
+    const app = p.src();
+    const dst = p.dst();
+    // On this host it may be an answer to one of the relay's own sockets,
+    // which must not be taken for a flow of the answering program's.
+    if (seen.loopback and datagrams.isOwnPort(io, dst.port)) return it.send(p.bytes, addr);
+    it.mutex.lockUncancelable(io);
+    const known = it.udp_owners.get(gpa, now, app, it);
+    it.mutex.unlock(io);
+    const pid = switch (known.owner) {
+        .process => |pid| pid,
+        .excluded => return it.send(p.bytes, addr),
+        .unknown => {
+            if (known.fresh) log.info("dropping datagrams from port {d} to {f} port {d}: could not tell which process sent them", .{ app.port, fmtEndpoint(dst), dst.port });
+            return;
+        },
+    };
+    // The rest of the datagram is in fragments that cannot be told apart
+    // from anyone else's; sending part of it would get round the rules.
+    if (p.isFragment()) return log.debug("dropped a datagram from process {d} too large to carry unfragmented", .{pid});
+    datagrams.forward(io, address(app), .{
+        .dst = std.mem.readInt(u128, &dst.addr, .big),
+        .port = dst.port,
+        .pid = pid,
+        .exe = known.exe,
+    }, .{ .if_idx = addr.data.network.if_idx, .sub_if_idx = addr.data.network.sub_if_idx, .loopback = seen.loopback }, p.payload());
+}
+
+/// For `udp.Owners`: who sends from `app`.
+pub fn udpOwner(it: *Interceptor, app: ip.Endpoint, exe_buf: []u8) udp.Owners.Known {
+    const pid = it.table.udpPid(app) orelse return .{ .owner = .unknown };
+    const exe = owners.exePath(pid, exe_buf);
+    return .{ .owner = Reflector.judge(pid, it.self_pid, it.scope, exe), .exe = exe };
+}
+
+/// Where the UDP relay's replies go.
+pub fn replies(it: *Interceptor) UdpRelay.Replies {
+    return .{ .ptr = it, .sendFn = deliver };
+}
+
+/// Builds a reply and injects it the way the application's datagram left,
+/// reversed: inbound on the same interface (loopback stays outbound, as
+/// Windows delivers it).
+fn deliver(ptr: *anyopaque, io: Io, route: UdpRoute, app: net.IpAddress, peer: net.IpAddress, payload: []const u8) void {
+    const it: *Interceptor = @ptrCast(@alignCast(ptr));
+    it.reply_mutex.lockUncancelable(io);
+    defer it.reply_mutex.unlock(io);
+    const p = ip.udp(&it.buffers[2], .of(peer), .of(app), payload) orelse
+        return log.debug("a reply of {d} bytes is too large to deliver", .{payload.len});
+    var addr = std.mem.zeroes(WinDivert.Address);
+    addr.bits.outbound = route.loopback;
+    addr.bits.loopback = route.loopback;
+    addr.bits.ipv6 = p.isV6();
+    addr.bits.ip_checksum = true;
+    addr.bits.udp_checksum = true;
+    addr.data.network = .{ .if_idx = route.if_idx, .sub_if_idx = route.sub_if_idx };
+    it.send(p.bytes, &addr);
+}
+
+fn address(e: ip.Endpoint) net.IpAddress {
+    return core.pattern.toAddress(std.mem.readInt(u128, &e.addr, .big), e.port);
 }
 
 /// Injects a rewritten packet as arriving from the network. Loopback

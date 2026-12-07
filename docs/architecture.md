@@ -134,6 +134,18 @@ has been quiet for `udp_idle_timeout_s`, or when its SOCKS5 proxy closes
 the association's control connection (RFC 1928 §6); the next datagram
 starts afresh under the same rules.
 
+On Windows the divert handle also takes outbound UDP. A datagram from an
+intercepted program is handed to the relay and the original dropped; the
+reply is built as if the destination had sent it and injected inbound on
+the interface the datagram left by (outbound on loopback, as Windows
+delivers it). The sender is found in the UDP table and remembered for ten
+seconds per endpoint, so a busy flow does not ask the system each time; a
+sender that cannot be found is dropped, not let through. DHCP, multicast
+and broadcast are never taken. Two limits: a datagram large enough to be
+fragmented is dropped (its later fragments cannot be told apart from
+anyone else's), and on loopback, answers to the relay's own sockets are
+recognized by port and passed.
+
 ## Timeouts
 
 No socket operation is given a timeout of its own (not every `std.Io`

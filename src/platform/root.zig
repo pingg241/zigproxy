@@ -4,12 +4,14 @@
 //!
 //! Every platform's `Interceptor` has the same surface:
 //!   relay_bind: Relay.Bind                 where the relay must listen
+//!   UdpRelay                               engine.UdpRelay(its own route)
 //!   init(io, Options) !Interceptor         deinit(*Interceptor, io)
 //!   origins(*Interceptor) Relay.Origins
+//!   replies(*Interceptor) UdpRelay.Replies how UDP replies reach applications
 //!   setLoopback(*Interceptor, bool) !void
-//!   run(*Interceptor, io, *Engine) Cancelable!void
-//!       its ongoing work (learning host names; on Windows, also moving
-//!       packets), until canceled
+//!   run(*Interceptor, io, *Engine, *UdpRelay) !void
+//!       its ongoing work (learning host names; handing datagrams to the
+//!       UDP relay; on Windows, also moving packets), until canceled
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -37,6 +39,7 @@ pub const Interceptor = switch (builtin.os.tag) {
 /// yet; starting one reports that.
 const Unsupported = struct {
     pub const relay_bind: engine.Relay.Bind = .loopback;
+    pub const UdpRelay = engine.UdpRelay(void);
 
     pub fn init(_: std.Io, _: Options) error{Unsupported}!Unsupported {
         return error.Unsupported;
@@ -45,10 +48,13 @@ const Unsupported = struct {
     pub fn origins(_: *Unsupported) engine.Relay.Origins {
         unreachable;
     }
+    pub fn replies(_: *Unsupported) UdpRelay.Replies {
+        unreachable;
+    }
     pub fn setLoopback(_: *Unsupported, _: bool) error{Unsupported}!void {
         return error.Unsupported;
     }
-    pub fn run(_: *Unsupported, _: std.Io, _: *engine.Engine) std.Io.Cancelable!void {}
+    pub fn run(_: *Unsupported, _: std.Io, _: *engine.Engine, _: *UdpRelay) std.Io.Cancelable!void {}
 };
 
 test {

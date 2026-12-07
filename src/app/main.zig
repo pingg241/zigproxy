@@ -121,12 +121,14 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
     });
     defer interceptor.deinit(io);
     var relay: Relay = .{ .engine = e, .origins = interceptor.origins() };
+    var datagrams: Interceptor.UdpRelay = .init(gpa, e, interceptor.replies());
+    defer datagrams.deinit(io);
 
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
     try tasks.concurrent(io, Relay.run, .{ &relay, io, &listener });
     var failed: std.atomic.Value(bool) = .init(false);
-    try tasks.concurrent(io, supervised(Interceptor), .{ &interceptor, io, e, &failed });
+    try tasks.concurrent(io, supervised(Interceptor), .{ &interceptor, io, e, &datagrams, &failed });
     log.info("relaying on port {d}", .{listener.port()});
 
     while (signals.wait(io) == .reload) reload(gpa, io, path, e, &interceptor, port);
@@ -137,10 +139,10 @@ fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {
 /// Runs an interceptor's ongoing work. If interception fails (the platform
 /// logs why), the program stops: going on would look like protection while
 /// traffic flows uninspected.
-fn supervised(comptime I: type) fn (*I, Io, *Engine, *std.atomic.Value(bool)) Io.Cancelable!void {
+fn supervised(comptime I: type) fn (*I, Io, *Engine, *I.UdpRelay, *std.atomic.Value(bool)) Io.Cancelable!void {
     return struct {
-        fn run(interceptor: *I, io: Io, e: *Engine, failed: *std.atomic.Value(bool)) Io.Cancelable!void {
-            interceptor.run(io, e) catch |err| {
+        fn run(interceptor: *I, io: Io, e: *Engine, datagrams: *I.UdpRelay, failed: *std.atomic.Value(bool)) Io.Cancelable!void {
+            interceptor.run(io, e, datagrams) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 failed.store(true, .release);
                 signals.request(.stop);
@@ -180,7 +182,8 @@ test "a failed interceptor stops the program" {
     const t = std.testing;
     t.log_level = .err;
     const Failing = struct {
-        fn run(_: *@This(), _: Io, _: *Engine) error{ InterceptionFailed, Canceled }!void {
+        const UdpRelay = engine.UdpRelay(void);
+        fn run(_: *@This(), _: Io, _: *Engine, _: *UdpRelay) error{ InterceptionFailed, Canceled }!void {
             return error.InterceptionFailed;
         }
     };
@@ -190,7 +193,8 @@ test "a failed interceptor stops the program" {
     signals.install(t.io);
     var failing: Failing = .{};
     var failed: std.atomic.Value(bool) = .init(false);
-    try supervised(Failing)(&failing, t.io, e, &failed);
+    var datagrams: Failing.UdpRelay = undefined;
+    try supervised(Failing)(&failing, t.io, e, &datagrams, &failed);
     try t.expect(failed.load(.acquire));
     try t.expectEqual(signals.Event.stop, signals.wait(t.io));
 }

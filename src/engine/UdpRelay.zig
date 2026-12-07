@@ -12,8 +12,6 @@
 //! quiet for the idle time, or the proxy ends the association. `forward`
 //! only queues, so no flow ever waits on another's network.
 
-const UdpRelay = @This();
-
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
@@ -29,80 +27,252 @@ const pattern = core.pattern;
 const socks5 = proto.socks5;
 const log = std.log.scoped(.udp);
 
-engine: *Engine,
-replies: Replies,
-gpa: Allocator,
-/// Guards `sessions`, `blocked`, `full` and every session's outbox.
-mutex: Io.Mutex = .init,
-sessions: std.AutoHashMapUnmanaged(Key, *Session) = .empty,
-blocked: Blocked = .{},
-/// Whether new flows are being turned away for want of a session; logged
-/// once each time it starts.
-full: bool = false,
-tasks: Io.Group = .init,
-
 pub const max_datagram = 65535;
 
-/// Delivers a reply to an application as if `peer` had sent it.
-/// Implemented by each platform's interceptor.
-pub const Replies = struct {
-    ptr: *anyopaque,
-    sendFn: *const fn (ptr: *anyopaque, io: Io, app: net.IpAddress, peer: net.IpAddress, payload: []const u8) void,
+/// A relay whose platform delivers replies by a `Route` of its own: what it
+/// noted about how to reach the application, from its latest datagram.
+pub fn UdpRelay(comptime Route: type) type {
+    return struct {
+        const Self = @This();
 
-    pub fn send(r: Replies, io: Io, app: net.IpAddress, peer: net.IpAddress, payload: []const u8) void {
-        r.sendFn(r.ptr, io, app, peer, payload);
-    }
-};
+        engine: *Engine,
+        replies: Replies,
+        gpa: Allocator,
+        /// Guards `sessions`, `blocked`, `full` and every session's outbox.
+        mutex: Io.Mutex = .init,
+        sessions: std.AutoHashMapUnmanaged(Key, *Session) = .empty,
+        blocked: Blocked = .{},
+        /// Whether new flows are being turned away for want of a session; logged
+        /// once each time it starts.
+        full: bool = false,
+        tasks: Io.Group = .init,
 
-pub fn init(gpa: Allocator, engine: *Engine, replies: Replies) UdpRelay {
-    return .{ .engine = engine, .replies = replies, .gpa = gpa };
-}
+        /// Delivers a reply to an application as if `peer` had sent it.
+        /// Implemented by each platform's interceptor.
+        pub const Replies = struct {
+            ptr: *anyopaque,
+            sendFn: *const fn (ptr: *anyopaque, io: Io, route: Route, app: net.IpAddress, peer: net.IpAddress, payload: []const u8) void,
 
-/// Ends every flow.
-pub fn deinit(u: *UdpRelay, io: Io) void {
-    u.tasks.cancel(io);
-    std.debug.assert(u.sessions.count() == 0);
-    u.sessions.deinit(u.gpa);
-}
+            pub fn send(r: Replies, io: Io, route: Route, app: net.IpAddress, peer: net.IpAddress, payload: []const u8) void {
+                r.sendFn(r.ptr, io, route, app, peer, payload);
+            }
+        };
 
-/// Carries a datagram that `app` sent to `origin`. Never waits on the
-/// network, so a platform can call it from its packet loop.
-pub fn forward(u: *UdpRelay, io: Io, app: net.IpAddress, origin: Relay.Origin, payload: []const u8) void {
-    if (payload.len > max_datagram) return;
-    const key: Key = .of(app, origin.dst, origin.port);
-    const now = nowMs(io);
-    u.mutex.lockUncancelable(io);
-    defer u.mutex.unlock(io);
-    if (u.sessions.get(key)) |s| return s.queue(u.gpa, io, payload);
-    if (u.blocked.has(key, now)) return;
+        pub fn init(gpa: Allocator, engine: *Engine, replies: Replies) Self {
+            return .{ .engine = engine, .replies = replies, .gpa = gpa };
+        }
 
-    const snap = u.engine.acquire();
-    const verdict = decide(u.engine, io, snap, origin);
-    const limits = snap.config.relay;
-    if (verdict == .block) {
-        u.engine.release(snap);
-        return u.blocked.put(key, now + @as(i64, limits.udp_idle_timeout_s) * std.time.ms_per_s);
-    }
-    if (u.sessions.count() >= limits.udp_max_sessions) {
-        u.engine.release(snap);
-        if (!u.full) log.warn("{d} UDP flows are open, the most allowed; new ones are dropped until some close", .{limits.udp_max_sessions});
-        u.full = true;
-        return;
-    }
-    const s = u.open(io, key, app, snap, verdict) catch {
-        u.engine.release(snap);
-        return log.warn("out of memory, dropping a datagram", .{});
+        /// Ends every flow.
+        pub fn deinit(u: *Self, io: Io) void {
+            u.tasks.cancel(io);
+            std.debug.assert(u.sessions.count() == 0);
+            u.sessions.deinit(u.gpa);
+        }
+
+        /// Whether `port` belongs to one of the relay's own sockets, so that a
+        /// platform passes what is sent to it instead of carrying it again.
+        pub fn isOwnPort(u: *Self, io: Io, port: u16) bool {
+            u.mutex.lockUncancelable(io);
+            defer u.mutex.unlock(io);
+            var it = u.sessions.valueIterator();
+            while (it.next()) |s| if (s.*.port == port) return true;
+            return false;
+        }
+
+        /// Carries a datagram that `app` sent to `origin`, which arrived by
+        /// `route`. Never waits on the network, so a platform can call it
+        /// from its packet loop.
+        pub fn forward(u: *Self, io: Io, app: net.IpAddress, origin: Relay.Origin, route: Route, payload: []const u8) void {
+            if (payload.len > max_datagram) return;
+            const key: Key = .of(app, origin.dst, origin.port);
+            const now = nowMs(io);
+            u.mutex.lockUncancelable(io);
+            defer u.mutex.unlock(io);
+            if (u.sessions.get(key)) |s| {
+                s.route = route;
+                return s.queue(u.gpa, io, payload);
+            }
+            if (u.blocked.has(key, now)) return;
+
+            const snap = u.engine.acquire();
+            const verdict = decide(u.engine, io, snap, origin);
+            const limits = snap.config.relay;
+            if (verdict == .block) {
+                u.engine.release(snap);
+                return u.blocked.put(key, now + @as(i64, limits.udp_idle_timeout_s) * std.time.ms_per_s);
+            }
+            if (u.sessions.count() >= limits.udp_max_sessions) {
+                u.engine.release(snap);
+                if (!u.full) log.warn("{d} UDP flows are open, the most allowed; new ones are dropped until some close", .{limits.udp_max_sessions});
+                u.full = true;
+                return;
+            }
+            const s = u.open(io, key, app, route, snap, verdict) catch {
+                u.engine.release(snap);
+                return log.warn("out of memory, dropping a datagram", .{});
+            };
+            u.sessions.putNoClobber(u.gpa, key, s) catch {
+                s.destroy(u.gpa, u.engine);
+                return log.warn("out of memory, dropping a datagram", .{});
+            };
+            u.tasks.concurrent(io, serve, .{ u, io, s }) catch {
+                _ = u.sessions.remove(key);
+                s.destroy(u.gpa, u.engine);
+                return log.warn("too busy, dropping a datagram", .{});
+            };
+            s.queue(u.gpa, io, payload);
+        }
+
+        const Session = struct {
+            key: Key,
+            app: net.IpAddress,
+            dst: net.IpAddress,
+            /// As of the latest datagram; guarded by the relay's mutex.
+            route: Route,
+            snap: *Engine.Snapshot,
+            verdict: Config.Verdict,
+            /// Guarded by the relay's mutex.
+            outbox: Outbox = .{},
+            /// The local port of the session's socket once open, else 0.
+            /// Guarded by the relay's mutex.
+            port: u16 = 0,
+            /// Bumped whenever a datagram is queued; the sending side waits on it.
+            queued: std.atomic.Value(u32) = .init(0),
+            /// Awake-clock milliseconds of the last datagram either way.
+            last_active_ms: std.atomic.Value(i64),
+            /// Where replies are received.
+            buf: *[socks5.max_udp_header + max_datagram]u8,
+
+            fn destroy(s: *Session, gpa: Allocator, engine: *Engine) void {
+                s.outbox.free(gpa);
+                engine.release(s.snap);
+                gpa.destroy(s.buf);
+                gpa.destroy(s);
+            }
+
+            /// With the relay's mutex held.
+            fn queue(s: *Session, gpa: Allocator, io: Io, payload: []const u8) void {
+                if (!s.outbox.push(gpa, payload)) return log.debug("{f}: send queue full, datagram dropped", .{s.dst});
+                _ = s.queued.fetchAdd(1, .release);
+                io.futexWake(u32, &s.queued.raw, 1);
+            }
+
+            fn touch(s: *Session, io: Io) void {
+                s.last_active_ms.store(nowMs(io), .monotonic);
+            }
+
+            fn quietFor(s: *const Session, io: Io, idle: Io.Duration) bool {
+                return nowMs(io) - s.last_active_ms.load(.monotonic) >= idle.toMilliseconds();
+            }
+        };
+
+        fn open(u: *Self, io: Io, key: Key, app: net.IpAddress, route: Route, snap: *Engine.Snapshot, verdict: Config.Verdict) Allocator.Error!*Session {
+            const s = try u.gpa.create(Session);
+            errdefer u.gpa.destroy(s);
+            s.* = .{
+                .key = key,
+                .app = app,
+                .dst = pattern.toAddress(key.dst, key.dst_port),
+                .route = route,
+                .snap = snap,
+                .verdict = verdict,
+                .last_active_ms = .init(nowMs(io)),
+                .buf = try u.gpa.create([socks5.max_udp_header + max_datagram]u8),
+            };
+            return s;
+        }
+
+        /// The session's life: open the far side, then carry datagrams both ways
+        /// until the flow goes quiet, its socket fails or the proxy ends the
+        /// association, whichever comes first.
+        fn serve(u: *Self, io: Io, s: *Session) Io.Cancelable!void {
+            defer u.finish(io, s);
+            const timeout: Io.Duration = .fromMilliseconds(s.snap.config.relay.handshake_timeout_ms);
+            const up = dial.within(io, timeout, Upstream, openUpstream, .{ io, s.verdict, s.dst }, Upstream.close) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => return log.warn("{f}: {t}", .{ s.dst, err }),
+            };
+            defer up.close(io);
+            u.mutex.lockUncancelable(io);
+            s.port = up.socket.address.getPort();
+            u.mutex.unlock(io);
+
+            const End = union(enum) { quiet: Io.Cancelable!void, failed: Io.Cancelable!void, closed: Io.Cancelable!void };
+            var slots: [3]End = undefined;
+            var race: Io.Select(End) = .init(io, &slots);
+            defer while (race.cancel()) |_| {};
+            race.concurrent(.quiet, pump, .{ u, io, s, up }) catch return busy();
+            race.concurrent(.failed, passReplies, .{ u, io, s, up }) catch return busy();
+            if (up.control) |c| race.concurrent(.closed, awaitClose, .{ io, c }) catch return busy();
+            if (try race.await() == .closed) log.debug("{f}: the proxy ended the association", .{s.dst});
+        }
+
+        fn busy() void {
+            log.warn("too busy to carry a UDP flow", .{});
+        }
+
+        /// Sends whatever is queued; returns once the flow has been quiet for the
+        /// idle time.
+        fn pump(u: *Self, io: Io, s: *Session, up: Upstream) Io.Cancelable!void {
+            const idle: Io.Duration = .fromSeconds(s.snap.config.relay.udp_idle_timeout_s);
+            while (true) {
+                const seen = s.queued.load(.acquire);
+                u.mutex.lockUncancelable(io);
+                var batch = s.outbox.take();
+                u.mutex.unlock(io);
+                defer batch.free(u.gpa);
+                if (batch.len == 0) {
+                    if (s.quietFor(io, idle)) return;
+                    try io.futexWaitTimeout(u32, &s.queued.raw, seen, .{ .duration = .{ .raw = idle, .clock = .awake } });
+                    continue;
+                }
+                for (batch.items[0..batch.len]) |item| try up.send(io, s.key, item);
+                s.touch(io);
+            }
+        }
+
+        /// Hands every reply to the platform; returns if the socket fails.
+        fn passReplies(u: *Self, io: Io, s: *Session, up: Upstream) Io.Cancelable!void {
+            while (true) {
+                const msg = up.socket.receive(io, s.buf) catch |err| switch (err) {
+                    error.Canceled => |e| return e,
+                    // What became of an earlier datagram (Windows reports these
+                    // even on unconnected sockets); the socket is still fine.
+                    error.PortUnreachable, error.ConnectionResetByPeer, error.MessageOversize => continue,
+                    else => return log.debug("{f}: {t}", .{ s.dst, err }),
+                };
+                const peer, const payload = if (up.control == null) .{ msg.from, msg.data } else unwrap: {
+                    if (!msg.from.eql(&up.to)) continue; // only the proxy's relay speaks for the far end
+                    const d = socks5.decodeUdp(msg.data) catch continue;
+                    break :unwrap .{ pattern.toAddress(d.ip, d.port), d.payload };
+                };
+                s.touch(io);
+                u.mutex.lockUncancelable(io);
+                const route = s.route;
+                u.mutex.unlock(io);
+                // An application only takes a reply from its own family.
+                const from = if (@as(std.meta.Tag(net.IpAddress), peer) == s.app) peer else s.dst;
+                u.replies.send(io, route, s.app, from, payload);
+            }
+        }
+
+        /// An association lasts only as long as its control connection
+        /// (RFC 1928 §6), so its end, or any failure on it, ends the session.
+        fn awaitClose(io: Io, control: net.Stream) Io.Cancelable!void {
+            var buf: [64]u8 = undefined;
+            var reader = control.reader(io, &buf);
+            _ = reader.interface.discardRemaining() catch {};
+            if (reader.err) |err| if (err == error.Canceled) return error.Canceled;
+        }
+
+        fn finish(u: *Self, io: Io, s: *Session) void {
+            u.mutex.lockUncancelable(io);
+            _ = u.sessions.remove(s.key);
+            u.full = false;
+            u.mutex.unlock(io);
+            s.destroy(u.gpa, u.engine);
+        }
     };
-    u.sessions.putNoClobber(u.gpa, key, s) catch {
-        s.destroy(u.gpa, u.engine);
-        return log.warn("out of memory, dropping a datagram", .{});
-    };
-    u.tasks.concurrent(io, serve, .{ u, io, s }) catch {
-        _ = u.sessions.remove(key);
-        s.destroy(u.gpa, u.engine);
-        return log.warn("too busy, dropping a datagram", .{});
-    };
-    s.queue(u.gpa, io, payload);
 }
 
 const Key = struct {
@@ -156,44 +326,6 @@ fn decide(engine: *Engine, io: Io, snap: *Engine.Snapshot, origin: Relay.Origin)
     return decision.verdict;
 }
 
-const Session = struct {
-    key: Key,
-    app: net.IpAddress,
-    dst: net.IpAddress,
-    snap: *Engine.Snapshot,
-    verdict: Config.Verdict,
-    /// Guarded by the relay's mutex.
-    outbox: Outbox = .{},
-    /// Bumped whenever a datagram is queued; the sending side waits on it.
-    queued: std.atomic.Value(u32) = .init(0),
-    /// Awake-clock milliseconds of the last datagram either way.
-    last_active_ms: std.atomic.Value(i64),
-    /// Where replies are received.
-    buf: *[socks5.max_udp_header + max_datagram]u8,
-
-    fn destroy(s: *Session, gpa: Allocator, engine: *Engine) void {
-        s.outbox.free(gpa);
-        engine.release(s.snap);
-        gpa.destroy(s.buf);
-        gpa.destroy(s);
-    }
-
-    /// With the relay's mutex held.
-    fn queue(s: *Session, gpa: Allocator, io: Io, payload: []const u8) void {
-        if (!s.outbox.push(gpa, payload)) return log.debug("{f}: send queue full, datagram dropped", .{s.dst});
-        _ = s.queued.fetchAdd(1, .release);
-        io.futexWake(u32, &s.queued.raw, 1);
-    }
-
-    fn touch(s: *Session, io: Io) void {
-        s.last_active_ms.store(nowMs(io), .monotonic);
-    }
-
-    fn quietFor(s: *const Session, io: Io, idle: Io.Duration) bool {
-        return nowMs(io) - s.last_active_ms.load(.monotonic) >= idle.toMilliseconds();
-    }
-};
-
 /// Datagrams on their way out, each copied with room in front for a SOCKS5
 /// header. Bounded in count and bytes, though one of any size always fits.
 const Outbox = struct {
@@ -238,119 +370,22 @@ const Upstream = struct {
         if (up.control) |c| c.close(io);
     }
 
-    /// Sends a queued datagram, framed for the proxy if there is one.
-    fn send(up: Upstream, io: Io, s: *const Session, item: []u8) Io.Cancelable!void {
+    /// Sends a queued datagram of the flow `key`, framed for the proxy if
+    /// there is one.
+    fn send(up: Upstream, io: Io, key: Key, item: []u8) Io.Cancelable!void {
         const data = if (up.control == null) item[Outbox.room..] else framed: {
             var head: [socks5.max_udp_header]u8 = undefined;
-            const n = socks5.encodeUdp(&head, s.key.dst, s.key.dst_port);
+            const n = socks5.encodeUdp(&head, key.dst, key.dst_port);
             const at = Outbox.room - n;
             @memcpy(item[at..Outbox.room], head[0..n]);
             break :framed item[at..];
         };
         up.socket.send(io, &up.to, data) catch |err| switch (err) {
             error.Canceled => |e| return e,
-            else => log.debug("{f}: {t}", .{ s.dst, err }),
+            else => log.debug("{f}: {t}", .{ pattern.toAddress(key.dst, key.dst_port), err }),
         };
     }
 };
-
-fn open(u: *UdpRelay, io: Io, key: Key, app: net.IpAddress, snap: *Engine.Snapshot, verdict: Config.Verdict) Allocator.Error!*Session {
-    const s = try u.gpa.create(Session);
-    errdefer u.gpa.destroy(s);
-    s.* = .{
-        .key = key,
-        .app = app,
-        .dst = pattern.toAddress(key.dst, key.dst_port),
-        .snap = snap,
-        .verdict = verdict,
-        .last_active_ms = .init(nowMs(io)),
-        .buf = try u.gpa.create([socks5.max_udp_header + max_datagram]u8),
-    };
-    return s;
-}
-
-/// The session's life: open the far side, then carry datagrams both ways
-/// until the flow goes quiet, its socket fails or the proxy ends the
-/// association, whichever comes first.
-fn serve(u: *UdpRelay, io: Io, s: *Session) Io.Cancelable!void {
-    defer u.finish(io, s);
-    const timeout: Io.Duration = .fromMilliseconds(s.snap.config.relay.handshake_timeout_ms);
-    const up = dial.within(io, timeout, Upstream, openUpstream, .{ io, s.verdict, s.dst }, Upstream.close) catch |err| switch (err) {
-        error.Canceled => |e| return e,
-        else => return log.warn("{f}: {t}", .{ s.dst, err }),
-    };
-    defer up.close(io);
-
-    const End = union(enum) { quiet: Io.Cancelable!void, failed: Io.Cancelable!void, closed: Io.Cancelable!void };
-    var slots: [3]End = undefined;
-    var race: Io.Select(End) = .init(io, &slots);
-    defer while (race.cancel()) |_| {};
-    race.concurrent(.quiet, pump, .{ u, io, s, up }) catch return busy();
-    race.concurrent(.failed, passReplies, .{ u, io, s, up }) catch return busy();
-    if (up.control) |c| race.concurrent(.closed, awaitClose, .{ io, c }) catch return busy();
-    if (try race.await() == .closed) log.debug("{f}: the proxy ended the association", .{s.dst});
-}
-
-fn busy() void {
-    log.warn("too busy to carry a UDP flow", .{});
-}
-
-/// Sends whatever is queued; returns once the flow has been quiet for the
-/// idle time.
-fn pump(u: *UdpRelay, io: Io, s: *Session, up: Upstream) Io.Cancelable!void {
-    const idle: Io.Duration = .fromSeconds(s.snap.config.relay.udp_idle_timeout_s);
-    while (true) {
-        const seen = s.queued.load(.acquire);
-        u.mutex.lockUncancelable(io);
-        var batch = s.outbox.take();
-        u.mutex.unlock(io);
-        defer batch.free(u.gpa);
-        if (batch.len == 0) {
-            if (s.quietFor(io, idle)) return;
-            try io.futexWaitTimeout(u32, &s.queued.raw, seen, .{ .duration = .{ .raw = idle, .clock = .awake } });
-            continue;
-        }
-        for (batch.items[0..batch.len]) |item| try up.send(io, s, item);
-        s.touch(io);
-    }
-}
-
-/// Hands every reply to the platform; returns if the socket fails.
-fn passReplies(u: *UdpRelay, io: Io, s: *Session, up: Upstream) Io.Cancelable!void {
-    while (true) {
-        const msg = up.socket.receive(io, s.buf) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            // What became of an earlier datagram (Windows reports these
-            // even on unconnected sockets); the socket is still fine.
-            error.PortUnreachable, error.ConnectionResetByPeer, error.MessageOversize => continue,
-            else => return log.debug("{f}: {t}", .{ s.dst, err }),
-        };
-        const peer, const payload = if (up.control == null) .{ msg.from, msg.data } else unwrap: {
-            if (!msg.from.eql(&up.to)) continue; // only the proxy's relay speaks for the far end
-            const d = socks5.decodeUdp(msg.data) catch continue;
-            break :unwrap .{ pattern.toAddress(d.ip, d.port), d.payload };
-        };
-        s.touch(io);
-        u.replies.send(io, s.app, peer, payload);
-    }
-}
-
-/// An association lasts only as long as its control connection
-/// (RFC 1928 §6), so its end, or any failure on it, ends the session.
-fn awaitClose(io: Io, control: net.Stream) Io.Cancelable!void {
-    var buf: [64]u8 = undefined;
-    var reader = control.reader(io, &buf);
-    _ = reader.interface.discardRemaining() catch {};
-    if (reader.err) |err| if (err == error.Canceled) return error.Canceled;
-}
-
-fn finish(u: *UdpRelay, io: Io, s: *Session) void {
-    u.mutex.lockUncancelable(io);
-    _ = u.sessions.remove(s.key);
-    u.full = false;
-    u.mutex.unlock(io);
-    s.destroy(u.gpa, u.engine);
-}
 
 pub const OpenError = dial.Error || net.IpAddress.BindError;
 

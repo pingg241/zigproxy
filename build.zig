@@ -110,6 +110,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "nat", .root = "src/platform/windows/Nat.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "reflector", .root = "src/platform/windows/Reflector.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "firewall", .root = "src/platform/windows/firewall.zig", .imports = &.{.{ .name = "core", .module = core }} },
+        .{ .name = "datagrams", .root = "src/platform/windows/udp.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
         .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{

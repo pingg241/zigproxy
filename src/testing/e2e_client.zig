@@ -1,12 +1,14 @@
 //! The application in end-to-end tests. It connects (on Linux from a
 //! cgroup it joins first, and optionally from a chosen local address and
 //! port), sends one message, half-closes, and prints everything it
-//! receives until the other side closes.
+//! receives until the other side closes. With `udp` first, it sends the
+//! message as one datagram instead and prints the first answer, or nothing
+//! if none comes within a few seconds.
 //!
-//!   e2e-client <cgroup-dir | -> <dst-ip> <dst-port> <message> [<src-ip> <src-port>]
+//!   e2e-client [udp] <cgroup-dir | -> <dst-ip> <dst-port> <message> [<src-ip> <src-port>]
 //!
-//! The cgroup is ignored off Linux. Exit status: 0 done, 1 bad usage,
-//! 2 setup failed, 3 connect failed.
+//! The cgroup is ignored off Linux, and a source address with `udp`.
+//! Exit status: 0 done, 1 bad usage, 2 setup failed, 3 connect failed.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -17,11 +19,14 @@ const net = Io.net;
 
 pub fn main(init: std.process.Init) u8 {
     const io = init.io;
-    const args = init.minimal.args.toSlice(init.arena.allocator()) catch return 2;
+    const all = init.minimal.args.toSlice(init.arena.allocator()) catch return 2;
+    const udp = all.len > 1 and std.mem.eql(u8, all[1], "udp");
+    const args = if (udp) all[1..] else all;
     if (args.len != 5 and args.len != 7) return 1;
     const dst = parse(args[2], args[3]) orelse return 1;
     const msg = args[4];
     if (builtin.os.tag == .linux and !std.mem.eql(u8, args[1], "-")) join(args[1]) orelse return 2;
+    if (udp) return exchange(io, dst, msg);
     if (args.len == 5) return talk(io, dst, msg);
     return talkFrom(io, parse(args[5], args[6]) orelse return 1, dst, msg);
 }
@@ -40,6 +45,33 @@ fn talk(io: Io, dst: net.IpAddress, msg: []const u8) u8 {
     var out = Io.File.stdout().writer(io, &out_buf);
     _ = reader.interface.streamRemaining(&out.interface) catch {};
     out.interface.flush() catch {};
+    return 0;
+}
+
+/// Sends one datagram and prints the first answer. Nothing within a few
+/// seconds means none is coming (blocked), so it prints nothing.
+fn exchange(io: Io, dst: net.IpAddress, msg: []const u8) u8 {
+    const any: net.IpAddress = switch (dst) {
+        .ip4 => .{ .ip4 = .unspecified(0) },
+        .ip6 => .{ .ip6 = .unspecified(0) },
+    };
+    const socket = any.bind(io, .{ .mode = .dgram }) catch return 2;
+    defer socket.close(io);
+    socket.send(io, &dst, msg) catch return 3;
+
+    var buf: [2048]u8 = undefined;
+    const Wait = union(enum) { reply: net.Socket.ReceiveError!net.IncomingMessage, timeout: Io.Cancelable!void };
+    var slots: [2]Wait = undefined;
+    var race: Io.Select(Wait) = .init(io, &slots);
+    defer while (race.cancel()) |_| {};
+    race.concurrent(.reply, net.Socket.receive, .{ &socket, io, &buf }) catch return 2;
+    race.concurrent(.timeout, Io.sleep, .{ io, .fromSeconds(3), .awake }) catch return 2;
+    const reply = switch (race.await() catch return 2) {
+        .reply => |r| r catch return 0,
+        .timeout => return 0,
+    };
+    var out = Io.File.stdout().writer(io, &.{});
+    out.interface.writeAll(reply.data) catch {};
     return 0;
 }
 
