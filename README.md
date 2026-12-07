@@ -47,6 +47,29 @@ zigproxy version
 A reload keeps running connections on the rules they started with; an
 invalid file leaves the running configuration in place.
 
+### Desktop app (Windows)
+
+`zigproxy-app.exe`, next to `zigproxy.exe` and WinDivert, is a window for
+the same work without a terminal or JSON: choose programs (or click "加规则"
+on a live connection), write rules, add proxies, then start and stop. It
+runs as you; each start asks Windows once for administrator rights to run
+`zigproxy.exe`, and from then on the app talks to it only through the
+control interface below. Closing the window while zigproxy runs asks
+whether to leave it running in the background; opening the app again finds
+it.
+
+| File | Holds |
+|---|---|
+| `%APPDATA%\zigproxy\config.json` | the configuration the app edits; checked with zigproxy's own parser before every save |
+| `%APPDATA%\zigproxy\desktop.txt` | the app's look: `system`, `light` or `dark` |
+| `%LOCALAPPDATA%\zigproxy\control-token`, `control-port` | how the app reaches the running zigproxy |
+| `%LOCALAPPDATA%\zigproxy\zigproxy.log` | zigproxy's log from the last start the app made |
+
+The app's pages, drawing and behaviour are platform-neutral and tested
+without a window (`zig build test-desktop-flow`): adding a proxy and a
+rule, starting, a reload changing zigproxy's state, and stopping, against
+the real control interface in-process with nothing intercepted.
+
 ### Control interface
 
 `--control <port>` serves a small HTTP interface on `127.0.0.1` only. The
@@ -156,7 +179,7 @@ zig build test                               # every suite
 zig build test-dns                           # one suite
 ci/run-suites.sh test                        # every suite in isolation, with a summary
 zig build check -Dtarget=aarch64-macos       # compile-only check
-zig build -Dtarget=x86_64-windows -Dwindivert=<dir with WinDivert.dll>
+zig build -Dtarget=x86_64-windows -Dwindivert=<dir with WinDivert.dll>  # also zigproxy-app.exe
 ```
 
 The end-to-end suite intercepts for real and needs root or administrator;

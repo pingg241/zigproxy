@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [x86_64-macos, aarch64-macos, aarch64-linux-musl, x86_64-linux-musl, aarch64-windows]
+        target: [x86_64-macos, aarch64-macos, aarch64-linux-musl, x86_64-linux-musl, aarch64-windows, x86_64-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,3 +81,22 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
       - run: zig build check -Dtarget=${{ matrix.target }}
+
+  # A Windows build to try by hand: zigproxy, the desktop app and WinDivert.
+  windows-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Fetch WinDivert
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/windivert.zip" "https://github.com/basil00/WinDivert/releases/download/v$WINDIVERT_VERSION/WinDivert-$WINDIVERT_VERSION-A.zip"
+          echo "$WINDIVERT_SHA256  $RUNNER_TEMP/windivert.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/windivert.zip" -d "$RUNNER_TEMP"
+      - run: zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe -Dstrip "-Dwindivert=$RUNNER_TEMP/WinDivert-$WINDIVERT_VERSION-A/x64" --prefix bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zigproxy-windows-x64
+          path: bundle/bin

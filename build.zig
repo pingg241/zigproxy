@@ -42,15 +42,34 @@ pub fn build(b: *std.Build) void {
         .{ .name = "platform", .module = platform },
         .{ .name = "options", .module = build_options.createModule() },
     };
+    const strip = b.option(bool, "strip", "Omit debug information from the release executables");
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/main.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = b.option(bool, "strip", "Omit debug information from the release executable"),
+        .strip = strip,
         .imports = app_imports,
     });
     const exe = b.addExecutable(.{ .name = "zigproxy", .root_module = app });
     b.installArtifact(exe);
+
+    // The control interface on its own, for tests that drive it in-process.
+    const control = b.createModule(.{
+        .root_source_file = b.path("src/app/control.zig"),
+        .target = target,
+        .imports = app_imports,
+    });
+    // The desktop app: an unprivileged window that drives zigproxy through
+    // the control interface. Windows only, for now.
+    const desktop_imports: []const std.Build.Module.Import = &.{.{ .name = "core", .module = core }};
+    const desktop = b.addExecutable(.{ .name = "zigproxy-app", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/desktop/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = desktop_imports,
+    }) });
+    desktop.subsystem = .windows;
 
     // Windows needs WinDivert beside the program at run time. Given its
     // directory, it is installed there, and the Windows end-to-end suite
@@ -121,6 +140,15 @@ pub fn build(b: *std.Build) void {
         .{ .name = "macos", .root = "src/platform/root.zig", .imports = platform_imports, .os = .macos },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
         .{ .name = "control", .root = "src/app/control.zig", .imports = app_imports },
+        .{ .name = "desktop-ui", .root = "src/desktop/ui.zig", .imports = &.{} },
+        .{ .name = "desktop-config", .root = "src/desktop/Doc.zig", .imports = desktop_imports },
+        .{ .name = "desktop-client", .root = "src/desktop/Client.zig", .imports = &.{} },
+        .{ .name = "desktop-flow", .root = "src/desktop/flow_test.zig", .imports = &.{
+            .{ .name = "core", .module = core },
+            .{ .name = "engine", .module = engine },
+            .{ .name = "control", .module = control },
+        } },
+        .{ .name = "desktop-windows", .root = "src/desktop/win32.zig", .imports = desktop_imports, .os = .windows },
         .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{
             .{ .name = "core", .module = core },
             .{ .name = "engine", .module = engine },
@@ -162,6 +190,10 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&t.step);
     }
     check.dependOn(&exe.step);
+    if (is_windows) {
+        b.installArtifact(desktop);
+        check.dependOn(&desktop.step);
+    }
 }
 
 const zon_version = @import("build.zig.zon").version;
