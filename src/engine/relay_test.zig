@@ -34,7 +34,6 @@ const Harness = struct {
     listener: Relay.Listener,
     running: Io.Future(Io.Cancelable!void),
 
-    /// `config` may use `$ECHO` for the echo server's port.
     fn start(h: *Harness, config_json: []const u8, banner: []const u8) !void {
         const io = testing.io;
         h.io = io;

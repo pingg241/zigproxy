@@ -56,6 +56,8 @@ pub const Relay = struct {
     handshake_timeout_ms: u32 = 10_000,
     tcp_idle_timeout_s: u32 = 300,
     udp_idle_timeout_s: u32 = 60,
+    /// UDP flows carried at once; new ones beyond this are dropped.
+    udp_max_sessions: u32 = 256,
 };
 
 pub const Verdict = union(enum) {

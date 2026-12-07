@@ -122,6 +122,15 @@ const Harness = struct {
         return r;
     }
 
+    /// Waits up to 5 s for the number of open sessions to reach `n`.
+    fn waitForSessions(h: *Harness, n: usize) !void {
+        var waited: u32 = 0;
+        while (h.sessions() != n) : (waited += 1) {
+            if (waited == 50) return error.SessionCount;
+            try h.io.sleep(.fromMilliseconds(100), .awake);
+        }
+    }
+
     fn expectSilence(h: *Harness, i: u32) !void {
         try testing.expectEqual(null, h.collected.wait(h.io, i, 300));
     }
@@ -163,7 +172,7 @@ test "a blocked flow goes nowhere" {
     h.send(5000, "ping");
     try h.expectSilence(0);
     try testing.expectEqual(@as(u32, 0), h.echo.received.load(.monotonic));
-    try testing.expectEqual(@as(usize, 1), h.sessions()); // decided once
+    try testing.expectEqual(@as(usize, 0), h.sessions()); // costs no session
 }
 
 const via_socks5 =
@@ -210,6 +219,61 @@ test "UDP a proxy cannot carry falls back as configured" {
     }
 }
 
+test "the proxy ending an association ends the session; the next datagram opens another" {
+    var h: Harness = undefined;
+    try h.start(via_socks5, .socks5);
+    defer h.stop();
+    h.proxy.association_replies = 1;
+    h.send(5000, "1");
+    _ = try h.expectReply(0, 5000, "re:1");
+    try h.waitForSessions(0);
+    h.send(5000, "2");
+    _ = try h.expectReply(1, 5000, "re:2");
+    try testing.expectEqual(@as(u32, 2), h.proxy.tunnels.load(.monotonic));
+}
+
+test "a hung proxy holds up neither the caller nor other flows" {
+    var silent: mock.Silent = .{};
+    var hung: mock.Silent.Running = undefined;
+    try hung.start(testing.io, &silent);
+    defer hung.stop();
+    var h: Harness = undefined;
+    var config: [512]u8 = undefined;
+    try h.start(try std.fmt.bufPrint(&config,
+        \\{{"proxies": [{{"id": 1, "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
+        \\  "rules": [{{"processes": ["dig"], "protocol": "udp", "localhost": true, "action": "proxy", "proxy": 1}},
+        \\            {{"processes": ["*"], "protocol": "udp", "localhost": true, "action": "direct"}}]}}
+    , .{hung.address().getPort()}), .socks5);
+    defer h.stop();
+    const before = Io.Clock.awake.now(h.io).toMilliseconds();
+    for (0..20) |_| h.send(5000, "stuck"); // its session waits on the handshake
+    const app: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 5001 } };
+    const dst = h.echo_server.address();
+    h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 8, .exe = "/usr/bin/nc" }, "kept");
+    try testing.expect(Io.Clock.awake.now(h.io).toMilliseconds() - before < 500);
+    const r = h.collected.wait(h.io, 0, 2000) orelse return error.NoReply; // well within the 10 s handshake
+    try testing.expectEqualStrings("re:kept", r.data());
+    try testing.expectEqual(@as(usize, 2), h.sessions());
+}
+
+test "flows beyond the session limit are dropped until one closes" {
+    var h: Harness = undefined;
+    try h.start(
+        \\{"relay": {"udp_idle_timeout_s": 1, "udp_max_sessions": 2},
+        \\  "rules": [{"processes": ["dig"], "protocol": "udp", "localhost": true, "action": "direct"}]}
+    , .socks5);
+    defer h.stop();
+    h.send(5001, "a");
+    h.send(5002, "b");
+    h.send(5003, "c"); // no room: dropped, not sent some other way
+    _ = h.collected.wait(h.io, 1, 5000) orelse return error.NoReply;
+    try h.expectSilence(2);
+    try testing.expectEqual(@as(u32, 2), h.echo.received.load(.monotonic));
+    try h.waitForSessions(0);
+    h.send(5003, "c");
+    _ = try h.expectReply(2, 5003, "re:c");
+}
+
 test "a quiet flow is closed, and the next datagram opens it again" {
     var h: Harness = undefined;
     try h.start(
@@ -220,11 +284,7 @@ test "a quiet flow is closed, and the next datagram opens it again" {
     h.send(5000, "a");
     _ = try h.expectReply(0, 5000, "re:a");
     try testing.expectEqual(@as(usize, 1), h.sessions());
-    var waited: u32 = 0;
-    while (h.sessions() != 0) : (waited += 1) {
-        if (waited == 40) return error.SessionNotClosed;
-        try h.io.sleep(.fromMilliseconds(100), .awake);
-    }
+    try h.waitForSessions(0);
     h.send(5000, "b");
     _ = try h.expectReply(1, 5000, "re:b");
 }
@@ -243,9 +303,5 @@ test "a proxy that cannot be reached loses only its own flow" {
     const dst = h.echo_server.address();
     h.relay.forward(h.io, app, .{ .dst = pattern.ipFromAddress(dst), .port = dst.getPort(), .pid = 8, .exe = "/usr/bin/nc" }, "kept");
     _ = try h.expectReply(0, 5001, "re:kept");
-    var waited: u32 = 0;
-    while (h.sessions() != 1) : (waited += 1) {
-        if (waited == 50) return error.SessionNotClosed;
-        try h.io.sleep(.fromMilliseconds(100), .awake);
-    }
+    try h.waitForSessions(1);
 }

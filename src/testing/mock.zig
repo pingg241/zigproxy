@@ -143,6 +143,10 @@ pub const Proxy = struct {
     /// Where every tunnel really goes, whatever was asked for (so tests can
     /// ask for names that do not resolve). Null: connect to what was asked.
     upstream: ?net.IpAddress = null,
+    /// Ends each UDP association after relaying this many replies, as a
+    /// proxy may; null keeps it until the client closes the control
+    /// connection.
+    association_replies: ?u32 = null,
 
     mutex: Io.Mutex = .init,
     /// The last tunnel target as the client wrote it ("host:port").
@@ -267,12 +271,14 @@ pub const Proxy = struct {
         w.writeAll(&.{ 5, 0, 0, 1, 127, 0, 0, 1, @intCast(port >> 8), @truncate(port) }) catch return;
         w.flush() catch return;
         _ = p.tunnels.fetchAdd(1, .monotonic);
-        var relay = io.concurrent(relayDatagrams, .{ p, io, socket }) catch return;
+        if (p.association_replies) |n| return relayDatagrams(p, io, socket, n) catch {};
+        var relay = io.concurrent(relayDatagrams, .{ p, io, socket, null }) catch return;
         defer relay.cancel(io) catch {};
         _ = r.discardRemaining() catch {};
     }
 
-    fn relayDatagrams(p: *Proxy, io: Io, socket: net.Socket) Io.Cancelable!void {
+    fn relayDatagrams(p: *Proxy, io: Io, socket: net.Socket, replies: ?u32) Io.Cancelable!void {
+        var left = replies;
         var client: ?net.IpAddress = null;
         var in: [2048]u8 = undefined;
         var out: [2048 + 22]u8 = undefined;
@@ -299,6 +305,10 @@ pub const Proxy = struct {
                 out[0..10].* = .{ 0, 0, 0, 1, from.bytes[0], from.bytes[1], from.bytes[2], from.bytes[3], @intCast(port >> 8), @truncate(port) };
                 @memcpy(out[10..][0..msg.data.len], msg.data);
                 socket.send(io, &client.?, out[0 .. 10 + msg.data.len]) catch {};
+                if (left) |*n| {
+                    n.* -= 1;
+                    if (n.* == 0) return;
+                }
             }
         }
     }

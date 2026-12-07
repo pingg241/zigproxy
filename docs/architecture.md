@@ -119,6 +119,17 @@ default: a rule asked for a proxy, so nothing goes around it unasked) or
 the rule that caused it. Explicit direct and block rules, and proxies that
 can carry UDP, are never a fallback.
 
+A flow (an application endpoint and a destination) is decided on its first
+datagram. A blocked flow costs only a slot in a small table, so a busy one
+is logged once per idle period, not once per datagram. Any other flow gets
+a session, up to `relay.udp_max_sessions` (256); beyond that new flows are
+dropped, never sent some other way. Handing a datagram to the relay only
+queues it (a bounded queue per session), so neither the platform nor
+another flow ever waits on a slow upstream. A session ends when the flow
+has been quiet for `udp_idle_timeout_s`, or when its SOCKS5 proxy closes
+the association's control connection (RFC 1928 §6); the next datagram
+starts afresh under the same rules.
+
 ## Timeouts
 
 No socket operation is given a timeout of its own (not every `std.Io`
