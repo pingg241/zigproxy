@@ -15,7 +15,7 @@
 //! program runs with a config of its own, and its CPU time and memory are
 //! read from the system while the workloads run.
 //!
-//!   zig build bench -Doptimize=ReleaseSafe [-- --quick] [-- --reps N]
+//!   zig build bench -Doptimize=ReleaseSafe [-Dbench-quick] [-Dbench-reps=N]
 //!
 //! Needs root (Linux) or administrator (Windows, with -Dwindivert). Prints
 //! a Markdown report on stdout and progress on stderr.

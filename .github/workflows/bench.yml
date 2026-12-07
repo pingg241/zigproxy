@@ -58,9 +58,7 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then as_root=(sudo -E env "PATH=$PATH"); fi
-          args=()
-          if [ "${{ inputs.quick }}" = true ]; then args+=(--quick); fi
-          "${as_root[@]}" zig build bench -Doptimize=ReleaseSafe ${WINDIVERT_ARG:-} -- "${args[@]}" | tee bench.md
+          "${as_root[@]}" zig build bench -Doptimize=ReleaseSafe -Dbench-quick=${{ inputs.quick == true || github.event_name == 'push' }} ${WINDIVERT_ARG:-} | tee bench.md
           cat bench.md >> "$GITHUB_STEP_SUMMARY"
       - name: Unload WinDivert
         if: always() && runner.os == 'Windows'

@@ -191,7 +191,8 @@ pub fn build(b: *std.Build) void {
         },
     }) });
     const bench_run = b.addRunArtifact(bench);
-    if (b.args) |args| bench_run.addArgs(args);
+    if (b.option(bool, "bench-quick", "Benchmark with smaller transfers and fewer connections") orelse false) bench_run.addArg("--quick");
+    if (b.option(u32, "bench-reps", "Runs of each benchmark workload (default 3)")) |n| bench_run.addArgs(&.{ "--reps", b.fmt("{d}", .{n}) });
     b.step("bench", "Measure throughput, latency and zigproxy's CPU and memory (needs root or administrator)").dependOn(&bench_run.step);
     check.dependOn(&bench.step);
     check.dependOn(&bench_client.step);
