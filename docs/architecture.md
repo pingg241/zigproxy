@@ -152,6 +152,21 @@ fragmented is dropped (its later fragments cannot be told apart from
 anyone else's), and on loopback, answers to the relay's own sockets are
 recognized by port and passed.
 
+On Linux the kernel cannot hand a datagram to userspace and drop it, so
+the flow is sent there instead. Each flow (a process and a destination)
+gets a loopback address of its own, 127.x.y.z, picked by a hash of the
+flow with a few next places tried, and filed in an LRU map. `connect` and
+`sendmsg` send the flow to that address at the interceptor's UDP socket,
+which learns the address from IP_PKTINFO and so the flow, and answers from
+the same address; `recvmsg` and `getpeername` show the application the
+real destination. DHCP, multicast, broadcast and the relay's own sockets
+are left alone. One gap: native IPv6 UDP cannot be sent to an IPv4
+address and IPv6 loopback has only one, so it is refused (EPERM) for
+intercepted programs, except multicast and, while loopback is not
+intercepted, `::1`. Applications that try IPv6 first then use IPv4; one
+that only speaks IPv6 cannot send UDP. Nothing goes around a proxy unasked.
+macOS carries TCP only.
+
 ## Timeouts
 
 No socket operation is given a timeout of its own (not every `std.Io`

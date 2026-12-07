@@ -200,8 +200,8 @@ const Fixture = struct {
     }
 };
 
-/// Linux carries UDP from milestone 5 on.
-const udp_intercepted = builtin.os.tag == .windows;
+/// macOS carries TCP only.
+const udp_intercepted = builtin.os.tag != .macos;
 
 fn ip(buf: []u8, a: net.IpAddress) []const u8 {
     const b = a.ip4.bytes;

@@ -106,12 +106,14 @@ pub fn Assembler(comptime Label: type, comptime Slot: type) type {
         }
 
         fn len(comptime ops: []const Op) usize {
+            @setEvalBranchQuota(10 * ops.len + 1000);
             var n: usize = 0;
             for (ops) |op| n += op.width();
             return n;
         }
 
         fn relocCount(comptime ops: []const Op) usize {
+            @setEvalBranchQuota(10 * ops.len + 1000);
             var n: usize = 0;
             for (ops) |op| n += @intFromBool(op == .map or op == .value);
             return n;
@@ -157,7 +159,15 @@ pub fn createMap(map_type: BPF.MapType, comptime Key: type, comptime Value: type
 }
 
 /// Loads a program. On rejection the verifier's explanation is in `log`.
+/// The first try keeps no log: a verifier log that outgrows its buffer
+/// fails even a program the verifier accepts.
 pub fn load(prog_type: BPF.ProgType, attach_type: BPF.AttachType, insns: []const Insn, log: []u8) Error!linux.fd_t {
+    if (log.len > 0) log[0] = 0;
+    return loadLogged(prog_type, attach_type, insns, &.{}) catch
+        loadLogged(prog_type, attach_type, insns, log);
+}
+
+fn loadLogged(prog_type: BPF.ProgType, attach_type: BPF.AttachType, insns: []const Insn, log: []u8) Error!linux.fd_t {
     var attr: BPF.Attr = .{ .prog_load = std.mem.zeroes(BPF.ProgLoadAttr) };
     const license = "GPL";
     attr.prog_load.prog_type = @backingInt(prog_type);
@@ -165,10 +175,11 @@ pub fn load(prog_type: BPF.ProgType, attach_type: BPF.AttachType, insns: []const
     attr.prog_load.insns = @intFromPtr(insns.ptr);
     attr.prog_load.insn_cnt = @intCast(insns.len);
     attr.prog_load.license = @intFromPtr(license.ptr);
-    attr.prog_load.log_buf = @intFromPtr(log.ptr);
-    attr.prog_load.log_size = @intCast(log.len);
-    attr.prog_load.log_level = 1;
-    if (log.len > 0) log[0] = 0;
+    if (log.len > 0) {
+        attr.prog_load.log_buf = @intFromPtr(log.ptr);
+        attr.prog_load.log_size = @intCast(log.len);
+        attr.prog_load.log_level = 1;
+    }
     return call(.prog_load, &attr, @sizeOf(BPF.ProgLoadAttr));
 }
 
