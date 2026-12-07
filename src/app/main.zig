@@ -8,7 +8,7 @@ const engine = @import("engine");
 const platform = @import("platform");
 const options = @import("options");
 const signals = @import("signals.zig");
-const Console = @import("console.zig");
+const Control = @import("control.zig");
 
 const Config = core.Config;
 const Engine = engine.Engine;
@@ -20,7 +20,8 @@ const log = std.log.scoped(.zigproxy);
 pub const std_options: std.Options = .{ .log_level = .info };
 
 const usage =
-    \\usage: zigproxy run <config.json> [--scope <processes>] [--ui <port>]
+    \\usage: zigproxy run <config.json> [--scope <processes>] [--control <port>]
+    \\                    [--control-token <file>]
     \\       zigproxy check <config.json>
     \\       zigproxy version
     \\
@@ -30,12 +31,14 @@ const usage =
     \\  --scope  only intercept these processes (Linux: a cgroup v2 directory;
     \\           Windows: a process name or path pattern, as in rules;
     \\           macOS: a user name or number)
-    \\  --ui     serve the web console on 127.0.0.1:<port>; the address to
-    \\           open, with its access token, is printed at start
+    \\  --control        serve the control interface (used by the desktop
+    \\                   app) on 127.0.0.1:<port>
+    \\  --control-token  read its access token from this file (32 hex
+    \\                   digits); without it, a random token is printed
     \\
 ;
 
-const Run = struct { config: []const u8, scope: ?[]const u8 = null, ui: ?u16 = null };
+const Run = struct { config: []const u8, scope: ?[]const u8 = null, control: ?u16 = null, control_token: ?[]const u8 = null };
 
 const Command = union(enum) {
     run: Run,
@@ -55,8 +58,10 @@ const Command = union(enum) {
             if (rest.len < 2) return null;
             if (std.mem.eql(u8, rest[0], "--scope")) {
                 cmd.run.scope = rest[1];
-            } else if (std.mem.eql(u8, rest[0], "--ui")) {
-                cmd.run.ui = std.fmt.parseInt(u16, rest[1], 10) catch return null;
+            } else if (std.mem.eql(u8, rest[0], "--control")) {
+                cmd.run.control = std.fmt.parseInt(u16, rest[1], 10) catch return null;
+            } else if (std.mem.eql(u8, rest[0], "--control-token")) {
+                cmd.run.control_token = rest[1];
             } else return null;
         }
         return cmd;
@@ -144,9 +149,14 @@ fn run(gpa: Allocator, io: Io, r: Run) !void {
     defer datagrams.deinit(io);
 
     // Declared before the tasks, so they end before these go.
-    var console: Console = .init(gpa, io, e, path, scope, listener.port(), forward);
-    var console_server: ?Io.net.Server = null;
-    defer if (console_server) |*s| s.deinit(io);
+    var token: ?[32]u8 = null;
+    if (r.control_token) |file| token = Control.readToken(gpa, io, file) catch |err| {
+        log.err("{s}: {t} (expected 32 hexadecimal digits)", .{ file, err });
+        return err;
+    };
+    var control: Control = .init(gpa, io, e, path, scope, listener.port(), token, forward);
+    var control_server: ?Io.net.Server = null;
+    defer if (control_server) |*s| s.deinit(io);
 
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
@@ -155,15 +165,18 @@ fn run(gpa: Allocator, io: Io, r: Run) !void {
     try tasks.concurrent(io, supervised(Interceptor), .{ &interceptor, io, e, &datagrams, &failed });
     log.info("relaying on port {d}", .{listener.port()});
 
-    if (r.ui) |ui_port| {
-        console_server = try console.listen(io, ui_port);
-        try tasks.concurrent(io, Console.run, .{ &console, io, &console_server.? });
-        log.info("console: http://127.0.0.1:{d}/#{s}", .{ console.port, console.token });
+    if (r.control) |control_port| {
+        control_server = try control.listen(io, control_port);
+        try tasks.concurrent(io, Control.run, .{ &control, io, &control_server.? });
+        if (token == null)
+            log.info("control interface on 127.0.0.1:{d}, token {s}", .{ control.port, control.token })
+        else
+            log.info("control interface on 127.0.0.1:{d}", .{control.port});
     }
 
     while (signals.wait(io) == .reload) {
         const failure = reload(gpa, io, path, e, &interceptor, port);
-        console.noteReload(io, if (failure) |*f| f.message() else null);
+        control.noteReload(io, if (failure) |*f| f.message() else null);
     }
     if (failed.load(.acquire)) return error.InterceptionFailed;
     log.info("stopping", .{});
@@ -184,8 +197,8 @@ fn supervised(comptime I: type) fn (*I, Io, *Engine, *I.UdpRelay, *std.atomic.Va
     }.run;
 }
 
-/// Hands the console's requests to the main loop, as signals would.
-fn forward(event: Console.Event) void {
+/// Hands the control interface's requests to the main loop, as signals would.
+fn forward(event: Control.Event) void {
     signals.request(switch (event) {
         .stop => .stop,
         .reload => .reload,
@@ -284,10 +297,11 @@ test "command line" {
     try t.expectEqualStrings("a.json", r.config);
     try t.expectEqualStrings("/sys/fs/cgroup/x", r.scope.?);
     try t.expectEqual(null, Command.parse(&.{ "zigproxy", "run", "a.json", "--scope" }));
-    const u = Command.parse(&.{ "zigproxy", "run", "a.json", "--ui", "7080", "--scope", "x" }).?.run;
-    try t.expectEqual(7080, u.ui.?);
+    const u = Command.parse(&.{ "zigproxy", "run", "a.json", "--control", "7080", "--scope", "x", "--control-token", "t.txt" }).?.run;
+    try t.expectEqual(7080, u.control.?);
     try t.expectEqualStrings("x", u.scope.?);
-    try t.expectEqual(null, Command.parse(&.{ "zigproxy", "run", "a.json", "--ui", "port" }));
+    try t.expectEqualStrings("t.txt", u.control_token.?);
+    try t.expectEqual(null, Command.parse(&.{ "zigproxy", "run", "a.json", "--control", "port" }));
     try t.expectEqual(null, Command.parse(&.{ "zigproxy", "run", "a.json", "--frob", "1" }));
     try t.expectEqual(null, Command.parse(&.{ "zigproxy", "check" }));
     try t.expectEqual(null, Command.parse(&.{ "zigproxy", "frobnicate", "x" }));

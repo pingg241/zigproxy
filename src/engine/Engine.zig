@@ -16,7 +16,7 @@ mutex: Io.Mutex = .init,
 current: *Snapshot,
 names: Names,
 queries: core.dns.Queries(1024) = .{},
-/// Recent flows and totals, for the console.
+/// Recent flows and totals, for the control interface.
 monitor: Monitor = .{},
 /// Bumped by every committed reload.
 generation: u64 = 1,

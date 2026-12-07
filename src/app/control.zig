@@ -1,11 +1,12 @@
-//! The web console: a small HTTP server on the loopback address that shows
-//! what the relay is doing and edits the configuration. Only this host can
-//! reach it, and only with the token printed at start: the page keeps it in
-//! the address fragment, and every API call carries it in a header, which a
-//! page from another site cannot set. The Host header must name the loopback
-//! address, so a hostile name resolving to 127.0.0.1 cannot reach it either.
+//! The control interface: a small HTTP server on the loopback address that
+//! reports what the relay is doing, edits the configuration, and reloads or
+//! stops the program. The desktop app drives zigproxy through it, so the app
+//! itself needs no privileges. Only this host can reach it, and only with the
+//! token: every call carries it in a header, which a web page cannot set for
+//! another site. The Host header must name the loopback address, so a
+//! hostile name resolving to 127.0.0.1 cannot reach it from a browser either.
 
-const Console = @This();
+const Control = @This();
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,7 +20,7 @@ const options = @import("options");
 const Config = core.Config;
 const Engine = engine_mod.Engine;
 const Monitor = engine_mod.Monitor;
-const log = std.log.scoped(.console);
+const log = std.log.scoped(.control);
 
 pub const Event = enum { stop, reload };
 
@@ -29,7 +30,7 @@ engine: *Engine,
 config_path: []const u8,
 scope: ?[]const u8,
 relay_port: u16,
-/// The console's own port, for checking Host headers.
+/// The interface's own port, for checking Host headers.
 port: u16 = 0,
 token: [32]u8,
 started_ms: i64,
@@ -41,17 +42,12 @@ reload_failed: bool = false,
 reload_message: [256]u8 = undefined,
 reload_message_len: usize = 0,
 
-const files = struct {
-    const index = @embedFile("web/index.html");
-    const css = @embedFile("web/app.css");
-    const js = @embedFile("web/app.js");
-};
-
 /// Requests larger than this are refused (a configuration is at most 1 MiB).
 const max_body = 1 << 20;
 const max_head = 16 * 1024;
 
-pub fn init(gpa: Allocator, io: Io, e: *Engine, config_path: []const u8, scope: ?[]const u8, relay_port: u16, request: *const fn (Event) void) Console {
+/// `token` is the one the caller was given, or null for a random one.
+pub fn init(gpa: Allocator, io: Io, e: *Engine, config_path: []const u8, scope: ?[]const u8, relay_port: u16, token: ?[32]u8, request: *const fn (Event) void) Control {
     var raw: [16]u8 = undefined;
     io.random(&raw);
     return .{
@@ -60,25 +56,46 @@ pub fn init(gpa: Allocator, io: Io, e: *Engine, config_path: []const u8, scope: 
         .config_path = config_path,
         .scope = scope,
         .relay_port = relay_port,
-        .token = std.fmt.bytesToHex(raw, .lower),
+        .token = token orelse std.fmt.bytesToHex(raw, .lower),
         .started_ms = wallMs(io),
         .request = request,
     };
+}
+
+/// Reads a token from a file: 32 hexadecimal digits, then optional white
+/// space. The desktop app writes it there, readable only by its user, so it
+/// never appears on a command line that other users can list.
+pub fn readToken(gpa: Allocator, io: Io, path: []const u8) ![32]u8 {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(128));
+    defer gpa.free(text);
+    return parseToken(text) orelse error.InvalidToken;
+}
+
+fn parseToken(text: []const u8) ?[32]u8 {
+    const t = std.mem.trimEnd(u8, text, " \t\r\n");
+    if (t.len != 32) return null;
+    var token: [32]u8 = undefined;
+    for (t, &token) |ch, *out| out.* = switch (ch) {
+        '0'...'9', 'a'...'f' => ch,
+        'A'...'F' => ch + ('a' - 'A'),
+        else => return null,
+    };
+    return token;
 }
 
 fn wallMs(io: Io) i64 {
     return Io.Clock.real.now(io).toMilliseconds();
 }
 
-pub fn listen(c: *Console, io: Io, port: u16) net.IpAddress.ListenError!net.Server {
+pub fn listen(c: *Control, io: Io, port: u16) net.IpAddress.ListenError!net.Server {
     const addr: net.IpAddress = .{ .ip4 = .loopback(port) };
     const server = try addr.listen(io, .{ .reuse_address = true });
     c.port = server.socket.address.getPort();
     return server;
 }
 
-/// Records how a reload went, for the page to show.
-pub fn noteReload(c: *Console, io: Io, failure: ?[]const u8) void {
+/// Records how a reload went, for the app to show.
+pub fn noteReload(c: *Control, io: Io, failure: ?[]const u8) void {
     c.mutex.lockUncancelable(io);
     defer c.mutex.unlock(io);
     c.reload_failed = failure != null;
@@ -88,7 +105,7 @@ pub fn noteReload(c: *Console, io: Io, failure: ?[]const u8) void {
 }
 
 /// Serves until canceled.
-pub fn run(c: *Console, io: Io, server: *net.Server) Io.Cancelable!void {
+pub fn run(c: *Control, io: Io, server: *net.Server) Io.Cancelable!void {
     var connections: Io.Group = .init;
     defer connections.cancel(io);
     while (true) {
@@ -103,7 +120,7 @@ pub fn run(c: *Console, io: Io, server: *net.Server) Io.Cancelable!void {
     }
 }
 
-fn serve(c: *Console, io: Io, conn: net.Stream) void {
+fn serve(c: *Control, io: Io, conn: net.Stream) void {
     defer conn.close(io);
     var in_buf: [max_head]u8 = undefined;
     var reader = conn.reader(io, &in_buf);
@@ -160,27 +177,19 @@ const Status = enum(u16) {
 
 fn respond(w: *Io.Writer, status: Status, content_type: []const u8, body: []const u8) Io.Writer.Error!void {
     try w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n", .{ @backingInt(status), status.phrase(), content_type, body.len });
-    try w.writeAll("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n" ++
-        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n" ++
-        "Connection: close\r\n\r\n");
+    try w.writeAll("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
     try w.writeAll(body);
     try w.flush();
 }
 
 const json_type = "application/json; charset=utf-8";
 
-fn handle(c: *Console, io: Io, req: *const Request, body: []const u8, w: *Io.Writer) !void {
+fn handle(c: *Control, io: Io, req: *const Request, body: []const u8, w: *Io.Writer) !void {
     if (!c.hostAllowed(req.host())) return respond(w, .misdirected, "text/plain", "unknown host");
     const path = req.path();
-    if (!std.mem.startsWith(u8, path, "/api/")) {
-        if (req.method != .GET and req.method != .HEAD) return respond(w, .method_not_allowed, "text/plain", "");
-        const page: ?struct { []const u8, []const u8 } =
-            if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) .{ "text/html; charset=utf-8", files.index } else if (std.mem.eql(u8, path, "/app.css")) .{ "text/css; charset=utf-8", files.css } else if (std.mem.eql(u8, path, "/app.js")) .{ "text/javascript; charset=utf-8", files.js } else null;
-        const p = page orelse return respond(w, .not_found, "text/plain", "not found");
-        return respond(w, .ok, p[0], p[1]);
-    }
+    if (!std.mem.startsWith(u8, path, "/api/")) return respond(w, .not_found, json_type, "{\"ok\":false,\"error\":\"not found\"}");
     if (!c.authorized(req)) return respond(w, .unauthorized, json_type, "{\"ok\":false,\"error\":\"unauthorized\"}");
-    // A page from elsewhere cannot add the token, but refuse it outright.
+    // A web page cannot add the token, but refuse one outright.
     if (req.origin()) |o| if (!c.originAllowed(o)) return respond(w, .forbidden, json_type, "{\"ok\":false,\"error\":\"cross-origin request\"}");
 
     var out: Io.Writer.Allocating = .init(c.gpa);
@@ -209,7 +218,7 @@ fn handle(c: *Console, io: Io, req: *const Request, body: []const u8, w: *Io.Wri
         try j.writeAll("{\"ok\":true}");
         break :blk .accepted;
     } else if (std.mem.eql(u8, api, "stop") and req.method == .POST) blk: {
-        log.info("stop requested from the console", .{});
+        log.info("stop requested through the control interface", .{});
         c.request(.stop);
         try j.writeAll("{\"ok\":true}");
         break :blk .accepted;
@@ -217,7 +226,7 @@ fn handle(c: *Console, io: Io, req: *const Request, body: []const u8, w: *Io.Wri
     return respond(w, status, json_type, out.written());
 }
 
-fn hostAllowed(c: *const Console, host: []const u8) bool {
+fn hostAllowed(c: *const Control, host: []const u8) bool {
     var buf: [32]u8 = undefined;
     for ([_][]const u8{ "127.0.0.1", "localhost" }) |name| {
         const want = std.fmt.bufPrint(&buf, "{s}:{d}", .{ name, c.port }) catch continue;
@@ -226,12 +235,12 @@ fn hostAllowed(c: *const Console, host: []const u8) bool {
     return false;
 }
 
-fn originAllowed(c: *const Console, origin: []const u8) bool {
+fn originAllowed(c: *const Control, origin: []const u8) bool {
     const prefix = "http://";
     return std.mem.startsWith(u8, origin, prefix) and c.hostAllowed(origin[prefix.len..]);
 }
 
-fn authorized(c: *const Console, req: *const Request) bool {
+fn authorized(c: *const Control, req: *const Request) bool {
     const prefix = "Bearer ";
     const auth = req.authorization();
     if (auth.len != prefix.len + c.token.len or !std.mem.startsWith(u8, auth, prefix)) return false;
@@ -266,7 +275,7 @@ fn check(gpa: Allocator, text: []const u8, j: *Io.Writer) !void {
 }
 
 /// Validates, writes the file, and asks for a reload.
-fn save(c: *Console, io: Io, text: []const u8, j: *Io.Writer) !Status {
+fn save(c: *Control, io: Io, text: []const u8, j: *Io.Writer) !Status {
     var diag: Config.Diagnostic = .{};
     var config = Config.parse(c.gpa, text, &diag) catch |err| {
         try j.writeAll("{\"ok\":false,\"error\":");
@@ -283,13 +292,13 @@ fn save(c: *Console, io: Io, text: []const u8, j: *Io.Writer) !Status {
         try j.writeAll("}");
         return .internal;
     };
-    log.info("{s} saved from the console", .{c.config_path});
+    log.info("{s} saved through the control interface", .{c.config_path});
     c.request(.reload);
     try j.writeAll("{\"ok\":true}");
     return .ok;
 }
 
-fn writeState(c: *Console, io: Io, j: *Io.Writer) !void {
+fn writeState(c: *Control, io: Io, j: *Io.Writer) !void {
     const entries = try c.gpa.alloc(Monitor.Entry, Monitor.capacity);
     defer c.gpa.free(entries);
     var totals: Monitor.Totals = undefined;
@@ -377,7 +386,7 @@ pub fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
 
 // --------------------------------------------------------------- requests ---
 
-/// The parts of a request head the console looks at. Values are copied
+/// The parts of a request head the interface looks at. Values are copied
 /// out of the reader's buffer, which later reads reuse.
 pub const Request = struct {
     method: Method = .GET,
@@ -500,14 +509,13 @@ fn remember(e: Event) void {
     requested = e;
 }
 
-fn testConsole(e: *Engine, path: []const u8) Console {
-    var c = init(testing.allocator, testing.io, e, path, null, 24010, remember);
+fn testControl(e: *Engine, path: []const u8) Control {
+    var c = init(testing.allocator, testing.io, e, path, null, 24010, "0123456789abcdef0123456789abcdef".*, remember);
     c.port = 7080;
-    c.token = "0123456789abcdef0123456789abcdef".*;
     return c;
 }
 
-fn call(c: *Console, text: []const u8) ![]u8 {
+fn call(c: *Control, text: []const u8) ![]u8 {
     var r: Io.Reader = .fixed(text);
     var req: Request = .{};
     try req.readHead(&r);
@@ -523,12 +531,7 @@ test "the API needs the token and a loopback Host" {
     var diag: Config.Diagnostic = .{};
     const e = try Engine.create(testing.allocator, testing.io, try .parse(testing.allocator, "{}", &diag));
     defer e.destroy();
-    var c = testConsole(e, "unused.json");
-
-    const page = try call(&c, "GET / HTTP/1.1\r\nHost: localhost:7080\r\n\r\n");
-    defer testing.allocator.free(page);
-    try testing.expect(std.mem.startsWith(u8, page, "HTTP/1.1 200 "));
-    try testing.expect(std.mem.indexOf(u8, page, "frame-ancestors 'none'") != null);
+    var c = testControl(e, "unused.json");
 
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:7080\r\n\r\n", "HTTP/1.1 401 " },
@@ -537,7 +540,8 @@ test "the API needs the token and a loopback Host" {
         .{ "GET / HTTP/1.1\r\nHost: evil.example:7080\r\n\r\n", "HTTP/1.1 421 " },
         .{ "POST /api/stop HTTP/1.1\r\n" ++ auth_headers ++ "Origin: http://evil.example\r\n\r\n", "HTTP/1.1 403 " },
         .{ "GET /api/nope HTTP/1.1\r\n" ++ auth_headers ++ "\r\n", "HTTP/1.1 404 " },
-        .{ "GET /nope HTTP/1.1\r\nHost: 127.0.0.1:7080\r\n\r\n", "HTTP/1.1 404 " },
+        .{ "GET / HTTP/1.1\r\nHost: 127.0.0.1:7080\r\n\r\n", "HTTP/1.1 404 " },
+        .{ "GET /api/state HTTP/1.1\r\nHost: localhost:7080\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n", "HTTP/1.1 200 " },
     };
     for (cases) |case| {
         const got = try call(&c, case[0]);
@@ -565,7 +569,7 @@ test "state reports flows, totals and rule hits as JSON" {
         \\ "rules":[{"processes":["curl"],"action":"proxy"}]}
     , &diag));
     defer e.destroy();
-    var c = testConsole(e, "unused.json");
+    var c = testControl(e, "unused.json");
 
     const snap = e.acquire();
     const decision = snap.config.decide(.{ .transport = .tcp, .dst = core.pattern.ipFromV4(.{ 192, 0, 2, 7 }), .port = 443, .exe = "/usr/bin/curl" });
@@ -613,7 +617,7 @@ test "saving validates, writes the file and asks for a reload" {
     const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/config.json", .{dir});
-    var c = testConsole(e, path);
+    var c = testControl(e, path);
 
     const invalid = try call(&c, "PUT /api/config HTTP/1.1\r\n" ++ auth_headers ++ "\r\n{\"default_proxy\":9}");
     defer testing.allocator.free(invalid);
@@ -638,12 +642,19 @@ test "saving validates, writes the file and asks for a reload" {
     try testing.expect(std.mem.indexOf(u8, checked, "rule 1 sends UDP") != null);
 }
 
-test "the console serves over a real socket" {
+test "tokens read from a file are 32 hexadecimal digits" {
+    try testing.expectEqualStrings("0123456789abcdef0123456789abcdef", &parseToken("0123456789ABCDEF0123456789abcdef\r\n").?);
+    try testing.expectEqual(null, parseToken("0123456789abcdef"));
+    try testing.expectEqual(null, parseToken("0123456789abcdef0123456789abcdeg"));
+    try testing.expectEqual(null, parseToken(" 0123456789abcdef0123456789abcdef"));
+}
+
+test "the control interface serves over a real socket" {
     var diag: Config.Diagnostic = .{};
     const e = try Engine.create(testing.allocator, testing.io, try .parse(testing.allocator, "{}", &diag));
     defer e.destroy();
     const io = testing.io;
-    var c = init(testing.allocator, io, e, "unused.json", null, 24010, ignore);
+    var c = init(testing.allocator, io, e, "unused.json", null, 24010, null, ignore);
     var server = try c.listen(io, 0);
     defer server.deinit(io);
     var task = try io.concurrent(run, .{ &c, io, &server });
@@ -653,11 +664,11 @@ test "the console serves over a real socket" {
     const conn = try addr.connect(io, .{ .mode = .stream });
     defer conn.close(io);
     var head_buf: [64]u8 = undefined;
-    const head = try std.fmt.bufPrint(&head_buf, "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{c.port});
+    const head = try std.fmt.bufPrint(&head_buf, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{c.port});
     var w = conn.writer(io, &.{});
     try w.interface.writeAll(head);
     var buf: [4096]u8 = undefined;
     var r = conn.reader(io, &buf);
     const status = try r.interface.takeDelimiterInclusive('\n');
-    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\n", status);
+    try testing.expectEqualStrings("HTTP/1.1 401 Unauthorized\r\n", status);
 }
