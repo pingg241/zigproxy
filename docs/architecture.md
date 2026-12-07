@@ -72,7 +72,10 @@ The decisions (`Reflector`) are separate from WinDivert, so they are
 tested on any system; the interceptor only moves packets. The relay
 listens on every address, because a reflected connection arrives at the
 address the application used, and the packet filter drops anything for
-the relay port that this program did not inject.
+the relay port that this program did not inject. Windows Firewall would
+still drop those arrivals on any interface but loopback, as it does for any
+program it has no rule for, so at start the program adds an inbound allow
+rule for its own executable (once per path; best effort, logged).
 
 Each new connection's owner is looked up once, at its SYN. This program's
 own connections, the kernel's, and (with a process scope) those of

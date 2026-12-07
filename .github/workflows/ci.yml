@@ -57,6 +57,10 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then as_root=(sudo -E env "PATH=$PATH"); fi
           "${as_root[@]}" ci/run-suites.sh test -De2e-required ${WINDIVERT_ARG:-}
+      # Hand the caches back, or setup-zig cannot clean them up.
+      - name: Own caches again
+        if: always() && runner.os == 'Linux'
+        run: sudo chown -R "$(id -u):$(id -g)" .zig-cache "$HOME/.cache/zig" || true
 
   # Targets without a runner here (macOS) or another CPU: compile only.
   cross-compile:

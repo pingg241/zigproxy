@@ -14,6 +14,7 @@ const WinDivert = @import("WinDivert.zig");
 const Reflector = @import("Reflector.zig");
 const Nat = @import("Nat.zig");
 const owners = @import("owners.zig");
+const firewall = @import("firewall.zig");
 const Options = @import("../root.zig").Options;
 
 const log = std.log.scoped(.windows);
@@ -43,13 +44,13 @@ pub const InitError = WinDivert.LoadError || WinDivert.OpenError || std.mem.Allo
 pub const RunError = error{InterceptionFailed} || Io.Cancelable;
 
 pub fn init(io: Io, options: Options) InitError!Interceptor {
-    _ = io;
     const lib = try WinDivert.load();
     const buffers = try gpa.create([2][WinDivert.mtu_max]u8);
     errdefer gpa.destroy(buffers);
     var nat: Nat = try .init(gpa, .{});
     errdefer nat.deinit(gpa);
 
+    firewall.allowSelf(io);
     // Outbound TCP, and anything arriving for the relay. Packets this
     // program injects are never diverted again.
     var filter_buf: [96]u8 = undefined;
