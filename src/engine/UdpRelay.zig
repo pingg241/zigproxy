@@ -246,13 +246,18 @@ pub fn UdpRelay(comptime Route: type) type {
                     const d = socks5.decodeUdp(msg.data) catch continue;
                     break :unwrap .{ pattern.toAddress(d.ip, d.port), d.payload };
                 };
+                // As a NAT would, take answers from the destination only:
+                // anything else is a stranger, and passing it on would make
+                // the application believe the destination said it.
+                if (!peer.eql(&s.dst)) {
+                    log.debug("{f}: dropped a datagram from {f}", .{ s.dst, peer });
+                    continue;
+                }
                 s.touch(io);
                 u.mutex.lockUncancelable(io);
                 const route = s.route;
                 u.mutex.unlock(io);
-                // An application only takes a reply from its own family.
-                const from = if (@as(std.meta.Tag(net.IpAddress), peer) == s.app) peer else s.dst;
-                u.replies.send(io, route, s.app, from, payload);
+                u.replies.send(io, route, s.app, s.dst, payload);
             }
         }
 

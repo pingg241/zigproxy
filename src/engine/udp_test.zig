@@ -178,6 +178,21 @@ test "a blocked flow goes nowhere" {
     try testing.expectEqual(@as(usize, 0), h.sessions()); // costs no session
 }
 
+test "only the destination answers for a flow, directly or through a proxy" {
+    for ([_][]const u8{ direct, via_socks5 }) |config| {
+        var h: Harness = undefined;
+        try h.start(config, .socks5);
+        defer h.stop();
+        h.echo.stranger.store(true, .monotonic);
+        h.send(5000, "ping");
+        try h.expectSilence(0);
+        try testing.expectEqual(@as(u32, 1), h.echo.received.load(.monotonic));
+        h.echo.stranger.store(false, .monotonic);
+        h.send(5000, "ping");
+        _ = try h.expectReply(0, 5000, "re:ping");
+    }
+}
+
 const via_socks5 =
     \\{"proxies": [{"id": 1, "type": "socks5", "host": "127.0.0.1", "port": $P}],
     \\  "rules": [{"processes": ["dig"], "protocol": "udp", "localhost": true, "action": "proxy", "proxy": 1}]}
@@ -193,7 +208,7 @@ test "a proxied flow goes through a SOCKS5 association" {
     h.send(5000, "3");
     for (0..3) |i| _ = try h.expectReply(@intCast(i), 5000, &.{ 'r', 'e', ':', '1' + @as(u8, @intCast(i)) });
     const r = h.collected.wait(h.io, 0, 0).?;
-    try testing.expect(r.peer.eql(&h.echo_server.address())); // the sender, as the proxy reports it
+    try testing.expect(r.peer.eql(&h.echo_server.address()));
     var target: [64]u8 = undefined;
     var expect: [64]u8 = undefined;
     try testing.expectEqualStrings(try std.fmt.bufPrint(&expect, "{f}", .{h.echo_server.address()}), h.proxy.lastTarget(h.io, &target));

@@ -132,7 +132,10 @@ is logged once per idle period, not once per datagram. Any other flow gets
 a session, up to `relay.udp_max_sessions` (256); beyond that new flows are
 dropped, never sent some other way. Handing a datagram to the relay only
 queues it (a bounded queue per session), so neither the platform nor
-another flow ever waits on a slow upstream. A session ends when the flow
+another flow ever waits on a slow upstream. As with a NAT, only the
+destination can answer a flow: a datagram from any other address, or that
+a proxy says came from one, is dropped, so an application never takes a
+stranger's datagram for its destination's. A session ends when the flow
 has been quiet for `udp_idle_timeout_s`, or when its SOCKS5 proxy closes
 the association's control connection (RFC 1928 §6); the next datagram
 starts afresh under the same rules.

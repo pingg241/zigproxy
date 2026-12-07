@@ -95,15 +95,21 @@ pub const UdpEcho = struct {
     banner: []const u8 = "",
     /// How many datagrams arrived.
     received: std.atomic.Value(u32) = .init(0),
+    /// Answer from another address, as a stranger would.
+    stranger: std.atomic.Value(bool) = .init(false),
 
     pub const Running = struct {
         io: Io,
         socket: net.Socket,
+        other: net.Socket,
         future: Io.Future(Io.Cancelable!void),
 
         pub fn start(r: *Running, io: Io, e: *UdpEcho) !void {
             const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
-            r.* = .{ .io = io, .socket = try addr.bind(io, .{ .mode = .dgram }), .future = undefined };
+            const socket = try addr.bind(io, .{ .mode = .dgram });
+            errdefer socket.close(io);
+            r.* = .{ .io = io, .socket = socket, .other = try addr.bind(io, .{ .mode = .dgram }), .future = undefined };
+            errdefer r.other.close(io);
             r.future = try io.concurrent(loop, .{ r, e });
         }
 
@@ -114,6 +120,7 @@ pub const UdpEcho = struct {
         pub fn stop(r: *Running) void {
             r.future.cancel(r.io) catch {};
             r.socket.close(r.io);
+            r.other.close(r.io);
         }
 
         fn loop(r: *Running, e: *UdpEcho) Io.Cancelable!void {
@@ -127,7 +134,8 @@ pub const UdpEcho = struct {
                 _ = e.received.fetchAdd(1, .monotonic);
                 @memcpy(out[0..e.banner.len], e.banner);
                 @memcpy(out[e.banner.len..][0..msg.data.len], msg.data);
-                r.socket.send(r.io, &msg.from, out[0 .. e.banner.len + msg.data.len]) catch {};
+                const from = if (e.stranger.load(.monotonic)) r.other else r.socket;
+                from.send(r.io, &msg.from, out[0 .. e.banner.len + msg.data.len]) catch {};
             }
         }
     };
@@ -280,6 +288,8 @@ pub const Proxy = struct {
     fn relayDatagrams(p: *Proxy, io: Io, socket: net.Socket, replies: ?u32) Io.Cancelable!void {
         var left = replies;
         var client: ?net.IpAddress = null;
+        // With `upstream` set, answers are passed off as the target's.
+        var asked: net.IpAddress = undefined;
         var in: [2048]u8 = undefined;
         var out: [2048 + 22]u8 = undefined;
         while (true) {
@@ -297,10 +307,11 @@ pub const Proxy = struct {
                     else => continue,
                 };
                 p.record(io, "{f}", .{target});
+                asked = target;
                 const payload = d[if (d[3] == 1) 10 else 22..];
                 socket.send(io, &(p.upstream orelse target), payload) catch {};
             } else {
-                const from = msg.from.ip4; // tests use IPv4 only
+                const from = (if (p.upstream == null) msg.from else asked).ip4; // tests use IPv4 only
                 const port = from.port;
                 out[0..10].* = .{ 0, 0, 0, 1, from.bytes[0], from.bytes[1], from.bytes[2], from.bytes[3], @intCast(port >> 8), @truncate(port) };
                 @memcpy(out[10..][0..msg.data.len], msg.data);
