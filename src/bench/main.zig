@@ -359,7 +359,7 @@ fn cpuMsPerGibDelivered(s: Sample) ?f64 {
     if (s.delivered_bytes == 0) return null;
     return @as(f64, @floatFromInt(s.cpu_ns)) / std.time.ns_per_ms / (@as(f64, @floatFromInt(s.delivered_bytes)) / GiB);
 }
-fn held(s: Sample) ?f64 {
+fn heldCount(s: Sample) ?f64 {
     return @floatFromInt(s.held);
 }
 fn kibPerHeld(s: Sample) ?f64 {
@@ -401,7 +401,7 @@ const cost = [_]Metric{
     .{ .label = "CPU per 1000 connections (ms)", .step = 3, .f = cpuMsPer1000 },
     .{ .label = "CPU per 1000 UDP round trips (ms)", .step = 5, .f = cpuMsPer1000, .precision = 1 },
     .{ .label = "CPU per GiB of UDP delivered (ms)", .step = 6, .f = cpuMsPerGibDelivered },
-    .{ .label = "Connections held open at once (of the ones tried)", .step = 7, .f = held },
+    .{ .label = "Connections held open at once (of the ones tried)", .step = 7, .f = heldCount },
     .{ .label = "Memory per held connection (KiB)", .step = 7, .f = kibPerHeld, .precision = 1 },
     .{ .label = "Threads per held connection", .step = 7, .f = threadsPerHeld, .precision = 2 },
 };
@@ -596,7 +596,7 @@ const Usage = struct {
 /// zigproxy itself, running with a config of the benchmark's.
 const Running = struct {
     child: std.process.Child,
-    drain: Io.Future(void),
+    draining: Io.Future(void),
 
     fn start(io: Io, gpa: std.mem.Allocator, scope: *const Scope, json: []const u8, probe: net.IpAddress) !Running {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = config_name, .data = json });
@@ -612,7 +612,7 @@ const Running = struct {
             child.kill(io);
             return err;
         };
-        var r: Running = .{ .child = child, .drain = draining };
+        var r: Running = .{ .child = child, .draining = draining };
         errdefer r.stop(io);
         // Intercepting once the probe port is blocked.
         var bufs: [2][24]u8 = undefined;
@@ -650,7 +650,7 @@ const Running = struct {
             _ = linux.kill(r.child.id.?, .TERM);
             _ = r.child.wait(io) catch {};
         } else r.child.kill(io);
-        r.drain.await(io);
+        r.draining.await(io);
         Io.Dir.cwd().deleteFile(io, config_name) catch {};
     }
 
