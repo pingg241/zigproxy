@@ -1,9 +1,11 @@
-//! Linux end to end, with real interception: a helper process joins a
-//! private cgroup and connects to mock servers by their real addresses; the
-//! eBPF programs send it to the relay, which routes it by the rules. The
-//! relay and the mocks run in this process, outside the cgroup. Needs root;
-//! skipped otherwise.
+//! End to end, with real interception: a helper process connects to mock
+//! servers by their real addresses; the platform sends it to the relay,
+//! which routes it by the rules. The relay and the mocks run in this
+//! process, which is never intercepted. Only the helper is in scope: on
+//! Linux it joins a private cgroup, on Windows it is named by its
+//! executable. Needs root or administrator; skipped otherwise.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
@@ -13,7 +15,11 @@ const core = @import("core");
 const engine = @import("engine");
 const mock = @import("mock");
 const client_path = @import("e2e").client;
-const Interceptor = @import("linux/Interceptor.zig");
+const Interceptor = switch (builtin.os.tag) {
+    .linux => @import("linux/Interceptor.zig"),
+    .windows => @import("windows/Interceptor.zig"),
+    else => @compileError("no interceptor"),
+};
 
 const Relay = engine.Relay;
 
@@ -38,32 +44,66 @@ const Gate = struct {
     }
 };
 
+/// The processes intercepted: only the helper.
+const Scope = switch (builtin.os.tag) {
+    .linux => struct {
+        buf: [std.fs.max_path_bytes]u8,
+        path: []const u8,
+
+        fn create(s: *Scope, io: Io) !void {
+            if (linux.geteuid() != 0) return error.SkipZigTest;
+            var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const root = try Interceptor.cgroup2Root(io, &root_buf);
+            s.path = try std.fmt.bufPrint(&s.buf, "{s}/zigproxy-e2e-{d}", .{ root, linux.getpid() });
+            Io.Dir.cwd().createDir(io, s.path, .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => |e| return e,
+            };
+        }
+
+        fn destroy(s: *Scope, io: Io) void {
+            Io.Dir.cwd().deleteDir(io, s.path) catch {};
+        }
+
+        /// The interceptor's scope option.
+        fn option(s: *const Scope) []const u8 {
+            return s.path;
+        }
+
+        /// The helper's first argument.
+        fn arg(s: *const Scope) []const u8 {
+            return s.path;
+        }
+    },
+    else => struct {
+        fn create(_: *Scope, _: Io) !void {}
+        fn destroy(_: *Scope, _: Io) void {}
+        fn option(_: *const Scope) []const u8 {
+            return std.fs.path.basename(client_path);
+        }
+        fn arg(_: *const Scope) []const u8 {
+            return "-";
+        }
+    },
+};
+
 const Fixture = struct {
     io: Io,
-    cgroup_buf: [std.fs.max_path_bytes]u8,
-    cgroup: []const u8,
+    scope: Scope,
     engine: *engine.Engine,
     listener: Relay.Listener,
     interceptor: Interceptor,
     gate: Gate,
     relay: Relay,
-    running: Io.Future(Io.Cancelable!void),
+    tasks: Io.Group,
 
     /// `config` may use `$P` for a mock proxy's port.
     fn start(f: *Fixture, config_json: []const u8) !void {
-        if (linux.geteuid() != 0) return error.SkipZigTest;
         const io = testing.io;
         f.io = io;
         testing.log_level = .err;
-
-        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const root = try Interceptor.cgroup2Root(io, &root_buf);
-        f.cgroup = try std.fmt.bufPrint(&f.cgroup_buf, "{s}/zigproxy-e2e-{d}", .{ root, linux.getpid() });
-        Io.Dir.cwd().createDir(io, f.cgroup, .default_dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => |e| return e,
-        };
-        errdefer Io.Dir.cwd().deleteDir(io, f.cgroup) catch {};
+        try f.scope.create(io);
+        errdefer f.scope.destroy(io);
 
         var diag: core.Config.Diagnostic = .{};
         const config = core.Config.parse(testing.allocator, config_json, &diag) catch |e| {
@@ -74,30 +114,33 @@ const Fixture = struct {
         errdefer f.engine.destroy();
         f.listener = try Relay.listen(io, 0, Interceptor.relay_bind);
         errdefer f.listener.deinit(io);
-        f.interceptor = try .init(io, .{
+        f.interceptor = Interceptor.init(io, .{
             .relay_port = f.listener.port(),
             .relay_v6 = f.listener.v6 != null,
             .loopback = true,
-            .scope = f.cgroup,
-        });
+            .scope = f.scope.option(),
+        }) catch |err| return if (err == error.AccessDenied) error.SkipZigTest else err;
         errdefer f.interceptor.deinit();
         f.gate = .{ .inner = f.interceptor.origins() };
         f.relay = .{ .engine = f.engine, .origins = .{ .ptr = &f.gate, .lookupFn = Gate.lookup } };
-        f.running = try io.concurrent(Relay.run, .{ &f.relay, io, &f.listener });
+        f.tasks = .init;
+        errdefer f.tasks.cancel(io);
+        try f.tasks.concurrent(io, Relay.run, .{ &f.relay, io, &f.listener });
+        try f.tasks.concurrent(io, Interceptor.run, .{ &f.interceptor, io, f.engine });
     }
 
     fn stop(f: *Fixture) void {
-        f.running.cancel(f.io) catch {};
+        f.tasks.cancel(f.io);
         f.interceptor.deinit();
         f.listener.deinit(f.io);
         f.engine.destroy();
-        Io.Dir.cwd().deleteDir(f.io, f.cgroup) catch {};
+        f.scope.destroy(f.io);
     }
 
     /// Starts the helper application connecting to `dst`, optionally from `src`.
     fn spawn(f: *Fixture, dst: net.IpAddress, msg: []const u8, src: ?net.IpAddress) !std.process.Child {
         var bufs: [4][64]u8 = undefined;
-        var argv: [7][]const u8 = .{ client_path, f.cgroup, ip(&bufs[0], dst), port(&bufs[1], dst), msg, undefined, undefined };
+        var argv: [7][]const u8 = .{ client_path, f.scope.arg(), ip(&bufs[0], dst), port(&bufs[1], dst), msg, undefined, undefined };
         var argc: usize = 5;
         if (src) |s| {
             argv[5] = ip(&bufs[2], s);
@@ -133,7 +176,7 @@ fn port(buf: []u8, a: net.IpAddress) []const u8 {
 }
 
 const rules_for_client =
-    \\{"rules": [{"processes": ["e2e-client"], "localhost": true, "action": "direct"}]}
+    \\{"rules": [{"processes": ["e2e-client*"], "localhost": true, "action": "direct"}]}
 ;
 
 test "an intercepted connection reaches its destination directly" {
@@ -154,7 +197,7 @@ test "a blocked application gets nothing" {
     defer server.stop();
     var f: Fixture = undefined;
     try f.start(
-        \\{"rules": [{"processes": ["e2e-client"], "localhost": true, "action": "block"}]}
+        \\{"rules": [{"processes": ["e2e-client*"], "localhost": true, "action": "block"}]}
     );
     defer f.stop();
     try f.roundTrip(server.address(), "world", "");
@@ -167,7 +210,7 @@ test "loopback interception switches on and off while running" {
     defer server.stop();
     var f: Fixture = undefined;
     try f.start(
-        \\{"rules": [{"processes": ["e2e-client"], "localhost": true, "action": "block"}]}
+        \\{"rules": [{"processes": ["e2e-client*"], "localhost": true, "action": "block"}]}
     );
     defer f.stop();
     try f.interceptor.setLoopback(false);
@@ -190,7 +233,7 @@ test "an intercepted connection goes through a SOCKS5 proxy" {
     var buf: [256]u8 = undefined;
     const config = try std.fmt.bufPrint(&buf,
         \\{{"proxies": [{{"id": 1, "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
-        \\  "rules": [{{"processes": ["e2e-client"], "localhost": true, "action": "proxy"}}]}}
+        \\  "rules": [{{"processes": ["e2e-client*"], "localhost": true, "action": "proxy"}}]}}
     , .{proxy_server.address().getPort()});
     var f: Fixture = undefined;
     try f.start(config);
@@ -204,7 +247,35 @@ test "an intercepted connection goes through a SOCKS5 proxy" {
     );
 }
 
+test "a connection to a remote address goes through a SOCKS5 proxy" {
+    // Nothing answers at this address (TEST-NET-3): the proxy sends every
+    // tunnel to the echo server, so only interception can make it reply.
+    const io = testing.io;
+    var echo: mock.Echo = .{ .banner = "far:" };
+    var server: mock.Echo.Running = undefined;
+    try server.start(io, &echo);
+    defer server.stop();
+    var proxy: mock.Proxy = .{ .kind = .socks5, .upstream = server.address() };
+    var proxy_server: mock.Proxy.Running = undefined;
+    try proxy_server.start(io, &proxy);
+    defer proxy_server.stop();
+
+    var buf: [256]u8 = undefined;
+    const config = try std.fmt.bufPrint(&buf,
+        \\{{"proxies": [{{"id": 1, "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
+        \\  "rules": [{{"processes": ["e2e-client*"], "action": "proxy"}}]}}
+    , .{proxy_server.address().getPort()});
+    var f: Fixture = undefined;
+    try f.start(config);
+    defer f.stop();
+    const far: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 7 }, .port = 80 } };
+    try f.roundTrip(far, "x", "far:x");
+    var target: [64]u8 = undefined;
+    try testing.expectEqualStrings("203.0.113.7:80", proxy.lastTarget(io, &target));
+}
+
 test "two connections from the same local port on different addresses are kept apart" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // the helper binds only on Linux
     const io = testing.io;
     var one: mock.Echo = .{ .banner = "one:" };
     var two: mock.Echo = .{ .banner = "two:" };

@@ -11,6 +11,8 @@ permissions:
 
 env:
   ZIG_VERSION: 0.17.1
+  WINDIVERT_VERSION: 2.2.2
+  WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
 
 jobs:
   format:
@@ -37,9 +39,20 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
+      # Windows interception needs WinDivert (LGPL-3.0 or GPL-2.0, the
+      # driver ProxyBridge also ships). Fetched, checked against a pinned
+      # hash, and used by the end-to-end suite; never committed.
+      - name: Fetch WinDivert
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/windivert.zip" "https://github.com/basil00/WinDivert/releases/download/v$WINDIVERT_VERSION/WinDivert-$WINDIVERT_VERSION-A.zip"
+          echo "$WINDIVERT_SHA256  $RUNNER_TEMP/windivert.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/windivert.zip" -d "$RUNNER_TEMP"
+          echo "WINDIVERT_ARG=-Dwindivert=$RUNNER_TEMP/WinDivert-$WINDIVERT_VERSION-A/x64" >> "$GITHUB_ENV"
       - name: Test suites
         shell: bash
-        run: ci/run-suites.sh test
+        run: ci/run-suites.sh test ${WINDIVERT_ARG:-}
 
   # Targets without a runner here (macOS) or another CPU: compile only.
   cross-compile:

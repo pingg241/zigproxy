@@ -51,9 +51,19 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "zigproxy", .root_module = app });
     b.installArtifact(exe);
 
+    // Windows needs WinDivert beside the program at run time. Given its
+    // directory, it is installed there, and the Windows end-to-end suite
+    // (which needs it) is built.
+    const windivert = b.option([]const u8, "windivert", "Directory holding WinDivert.dll and WinDivert64.sys (Windows)");
+    const windivert_files = [_][]const u8{ "WinDivert.dll", "WinDivert64.sys" };
+    const is_windows = target.result.os.tag == .windows;
+    if (windivert) |dir| if (is_windows) for (windivert_files) |name| {
+        b.getInstallStep().dependOn(&b.addInstallBinFile(.{ .cwd_relative = b.pathJoin(&.{ dir, name }) }, name).step);
+    };
+
     // Test doubles: echo server and mock proxies.
     const mock = b.createModule(.{ .root_source_file = b.path("src/testing/mock.zig"), .target = target });
-    // The application in Linux end-to-end tests, and where to find it.
+    // The application in end-to-end tests, and where to find it.
     const e2e_client = b.addExecutable(.{ .name = "e2e-client", .root_module = b.createModule(.{
         .root_source_file = b.path("src/testing/e2e_client.zig"),
         .target = target,
@@ -65,7 +75,15 @@ pub fn build(b: *std.Build) void {
     // Every suite is its own test binary and its own step, so a crash in one
     // cannot hide the results of the others: `zig build test` runs them all
     // and reports each failure separately.
-    const suites = [_]struct { name: []const u8, root: []const u8, imports: []const std.Build.Module.Import, os: ?std.Target.Os.Tag = null }{
+    const Suite = struct {
+        name: []const u8,
+        root: []const u8,
+        imports: []const std.Build.Module.Import,
+        os: ?std.Target.Os.Tag = null,
+        /// Real interception: Linux, or Windows given WinDivert.
+        e2e: bool = false,
+    };
+    const suites = [_]Suite{
         .{ .name = "glob", .root = "src/core/glob.zig", .imports = &.{} },
         .{ .name = "pattern", .root = "src/core/pattern.zig", .imports = &.{} },
         .{ .name = "rule", .root = "src/core/rule.zig", .imports = &.{} },
@@ -85,12 +103,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "reflector", .root = "src/platform/windows/Reflector.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
-        .{ .name = "e2e-linux", .root = "src/platform/linux_e2e_test.zig", .imports = &.{
+        .{ .name = "e2e", .root = "src/platform/e2e_test.zig", .imports = &.{
             .{ .name = "core", .module = core },
             .{ .name = "engine", .module = engine },
             .{ .name = "mock", .module = mock },
             .{ .name = "e2e", .module = e2e_options.createModule() },
-        }, .os = .linux },
+        }, .e2e = true },
     };
     const test_all = b.step("test", "Run every test suite");
     // Compiles everything without running it: the gate for targets this
@@ -98,6 +116,7 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Compile every artifact and test suite");
     for (suites) |s| {
         if (s.os) |os| if (target.result.os.tag != os) continue;
+        if (s.e2e and !(target.result.os.tag == .linux or (is_windows and windivert != null))) continue;
         const t = b.addTest(.{
             .name = s.name,
             .root_module = b.createModule(.{
@@ -107,10 +126,19 @@ pub fn build(b: *std.Build) void {
                 .imports = s.imports,
             }),
         });
-        const run = b.addRunArtifact(t);
+        const run = if (s.e2e and is_windows) run: {
+            // WinDivert is loaded from the program's own directory: run a
+            // copy with it alongside.
+            const files = b.addWriteFiles();
+            const copy = files.addCopyFile(t.getEmittedBin(), b.fmt("{s}.exe", .{s.name}));
+            for (windivert_files) |name| _ = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ windivert.?, name }) }, name);
+            const cmd = std.Build.Step.Run.create(b, b.fmt("run {s}", .{s.name}));
+            cmd.addFileArg(copy);
+            break :run &cmd.step;
+        } else &b.addRunArtifact(t).step;
         const step = b.step(b.fmt("test-{s}", .{s.name}), b.fmt("Run the {s} tests", .{s.name}));
-        step.dependOn(&run.step);
-        test_all.dependOn(&run.step);
+        step.dependOn(run);
+        test_all.dependOn(run);
         check.dependOn(&t.step);
     }
     check.dependOn(&exe.step);

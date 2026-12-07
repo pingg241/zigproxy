@@ -25,7 +25,7 @@ portable userspace code shared by all platforms.
 | Platform | Redirect | Origin lookup |
 |---|---|---|
 | Linux | cgroup `connect4/6` eBPF rewrites the destination to the relay; programs are assembled in Zig at compile time (no clang, libbpf or BTF) | eBPF map keyed by the app socket's local address and port, which is exactly the relay's peer; pid from the program, exe from `/proc` |
-| Windows | WinDivert packet reflection, loaded at run time with `std.DynLib` | NAT table keyed by a relay-side port allocated per connection, unique by construction; pid from the TCP table |
+| Windows | WinDivert packet reflection; the DLL is loaded at run time from the program's own directory only | NAT table keyed by a relay-side port allocated per connection, unique by construction; pid from the TCP table |
 | macOS (compile-checked only) | pf `rdr` | `DIOCNATLOOK`, pid via libproc |
 
 ## Modules
@@ -44,8 +44,11 @@ the ones to its left.
 - **engine**: the relay, dialing, the pump, and configuration reload. The
   configuration is an immutable snapshot swapped under a reference count, so
   a reload never pauses traffic and in-flight connections keep their rules.
+- **core** also holds the IPv4/IPv6 packet view (`ip`) that packet-level
+  platforms share: endpoints, in-place rewriting, checksums.
 - **platform**: the per-OS redirect and origin lookup behind one small
-  interface (`Relay.Origins`).
+  interface (`Relay.Origins`), plus each interceptor's ongoing work
+  (`run`: learning host names; on Windows, also moving packets).
 
 ## Windows NAT entries
 
@@ -57,10 +60,21 @@ two apps that share a source port (different local addresses, IPv4 and
 IPv6) cannot be confused. A second table maps the app's 4-tuple to its
 port for the packets that follow.
 
-An entry lives until both sides have closed, plus a TIME_WAIT hold so late
-packets still translate, and is then returned to the pool. If the pool is
-exhausted the app's connection is reset and the reason logged; it is never
-passed through untranslated, which would bypass the rules.
+An entry lives until both sides have closed (or either reset), plus a
+TIME_WAIT hold so late packets still translate, and is then returned to
+the pool. Free ports are reused in the order they were freed, so a port
+comes back as late as possible. If the pool is exhausted, entries silent
+for an hour are presumed lost and reclaimed; failing that the app's
+connection is reset and the reason logged. It is never passed through
+untranslated, which would bypass the rules.
+
+The decisions (`Reflector`) are separate from WinDivert, so they are
+tested on any system; the interceptor only moves packets. The relay
+listens on every address, because a reflected connection arrives at the
+address the application used, and the packet filter drops anything for
+the relay port that this program did not inject. The relay's own
+connections, the kernel's, and those of processes that cannot be named
+are never reflected.
 
 ## Host names
 
@@ -104,5 +118,8 @@ Every suite is its own test binary and its own build step (`test-<name>`),
 so one failure never hides another; `ci/run-suites.sh` runs them in
 isolation and each test is bounded by a timeout. The relay suite runs real
 sockets end to end against mock SOCKS5 and HTTP proxies. On Linux,
-`e2e-linux` (root only) adds real interception: a helper process joins a
-private cgroup and connects to mock servers by their own addresses.
+`e2e` adds real interception (root or administrator): a helper process,
+the only one in scope, connects to mock servers by their own addresses and
+to an address nothing answers at, reached only through a proxy. It runs on
+Linux, and on Windows given WinDivert (`-Dwindivert=<dir>`; CI fetches a
+pinned release).
