@@ -144,14 +144,18 @@ it skips without, unless built with `-De2e-required`.
 
 ## Releases
 
-`ci/package.sh` builds the release archives and `SHA256SUMS` into `dist/`.
-Pushing a tag `v<version>` (the version in `build.zig.zon`) for a commit on
-main publishes a release from them, with `.github/release-notes/<tag>.md` as
-its notes:
+For each new version, update `build.zig.zon` and add
+`.github/release-notes/vX.Y.Z.md`, then merge to `main`. In **Actions →
+Release → Run workflow**, select `main` and enter the matching `vX.Y.Z`.
+Leave **Publish** off to build five packages and `SHA256SUMS` without
+changing tags or releases. Turn it on only to ship a new version. Publishing
+requires successful main CI for the exact commit checked out by this run
+and refuses to reuse an existing tag. The Windows package does not bundle
+WinDivert.
 
-```sh
-git tag v0.1.0 origin/main && git push origin v0.1.0
-```
+To build locally, run `ci/package.sh dist` with Zig 0.17.1. The output
+directory must be empty. Verify the archives with
+`(cd dist && sha256sum -c SHA256SUMS)`.
 
 ## License
 

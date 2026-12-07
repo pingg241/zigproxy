@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/app/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = b.option(bool, "strip", "Omit debug information from the release executable"),
         .imports = app_imports,
     });
     const exe = b.addExecutable(.{ .name = "zigproxy", .root_module = app });

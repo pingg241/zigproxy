@@ -21,7 +21,11 @@ targets=(
   x86_64-windows:x86_64-windows
 )
 
-rm -rf "$out" && mkdir -p "$out"
+mkdir -p -- "$out"
+if [[ -n "$(find "$out" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+  echo "output directory must be empty: $out" >&2
+  exit 1
+fi
 out=$(cd "$out" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -29,7 +33,7 @@ trap 'rm -rf "$work"' EXIT
 for pair in "${targets[@]}"; do
   target=${pair%%:*}
   name=zigproxy-$version-${pair##*:}
-  zig build -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$work/$target"
+  zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true --prefix "$work/$target"
   mkdir "$work/$name"
   case $target in
     *windows*) exe=zigproxy.exe ;;
