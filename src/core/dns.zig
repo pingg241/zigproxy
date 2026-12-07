@@ -113,18 +113,33 @@ fn skipName(msg: []const u8, at: usize) ParseError!usize {
     return readName(msg, at, &scratch);
 }
 
-/// Remembers the most recent `capacity` address-to-name pairs. Inserting a
-/// known address replaces its name; when full, the oldest pair goes. All
-/// memory is reserved up front, so learning a name never allocates.
+/// Remembers which name each address was looked up by, for as long as the
+/// answer is valid: its TTL, but at least `min_ttl_s`, so a connection made
+/// just after a short-lived answer still gets its name. An address that
+/// answers for two different names while both are valid (a CDN, a shared
+/// host) is ambiguous and maps to no name until both expire, so a rule is
+/// never applied to the wrong site. Holds the newest `capacity` addresses;
+/// when full, the oldest goes. All memory is reserved up front, so learning
+/// a name never allocates.
 pub fn NameCache(comptime capacity: u16) type {
     return struct {
         const Self = @This();
 
+        pub const min_ttl_s = 60;
+
         mutex: Io.Mutex = .init,
         index: std.AutoArrayHashMapUnmanaged(Ip, u16) = .empty,
-        slots: [capacity]struct { ip: Ip, name: Name } = undefined,
+        slots: [capacity]Entry = undefined,
         used: u16 = 0,
         oldest: u16 = 0,
+
+        const Entry = struct {
+            ip: Ip,
+            name: Name,
+            /// On the awake clock, in seconds.
+            expires_s: i64,
+            ambiguous: bool,
+        };
 
         pub fn init(gpa: std.mem.Allocator) !Self {
             var self: Self = .{};
@@ -136,44 +151,73 @@ pub fn NameCache(comptime capacity: u16) type {
             self.index.deinit(gpa);
         }
 
-        pub fn put(self: *Self, io: Io, ip: Ip, name: []const u8) void {
-            if (name.len > max_name_len) return;
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            const slot = self.index.get(ip) orelse blk: {
-                const s = if (self.used < capacity) s: {
-                    self.used += 1;
-                    break :s self.used - 1;
-                } else s: {
-                    const s = self.oldest;
-                    self.oldest = (s + 1) % capacity;
-                    _ = self.index.swapRemove(self.slots[s].ip);
-                    break :s s;
-                };
-                self.index.putAssumeCapacity(ip, s);
-                break :blk s;
-            };
-            const entry = &self.slots[slot];
-            entry.ip = ip;
-            @memcpy(entry.name.buf[0..name.len], name);
-            entry.name.len = @intCast(name.len);
+        pub fn put(self: *Self, io: Io, ip: Ip, name: []const u8, ttl_s: u32) void {
+            self.putAt(io, ip, name, ttl_s, now(io));
         }
 
-        /// Copies the name for `ip` into `out` (the cache may change after the lock is released).
+        /// Copies the name for `ip` into `out` (the cache may change after
+        /// the lock is released). Null when unknown, expired or ambiguous.
         pub fn get(self: *Self, io: Io, ip: Ip, out: *Name) ?[]const u8 {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            const slot = self.index.get(ip) orelse return null;
-            out.* = self.slots[slot].name;
-            return out.slice();
+            return self.getAt(io, ip, out, now(io));
         }
 
         /// Records every address in a DNS response under the name that was asked for.
         pub fn learn(self: *Self, io: Io, msg: []const u8) usize {
             var r = Response.parse(msg) catch return 0;
+            const at = now(io);
             var n: usize = 0;
-            while (r.next() catch return n) |rec| : (n += 1) self.put(io, rec.ip, r.question.slice());
+            while (r.next() catch return n) |rec| : (n += 1) self.putAt(io, rec.ip, r.question.slice(), rec.ttl, at);
             return n;
+        }
+
+        /// `put` at a given time, on the clock `now` reads.
+        pub fn putAt(self: *Self, io: Io, ip: Ip, name: []const u8, ttl_s: u32, now_s: i64) void {
+            if (name.len > max_name_len) return;
+            const expires_s = now_s + @max(ttl_s, min_ttl_s);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+
+            if (self.index.get(ip)) |slot| {
+                const e = &self.slots[slot];
+                if (e.expires_s > now_s) {
+                    e.ambiguous = e.ambiguous or !std.mem.eql(u8, e.name.slice(), name);
+                    e.expires_s = @max(e.expires_s, expires_s);
+                    return;
+                }
+                e.* = entry(ip, name, expires_s);
+                return;
+            }
+            const slot = if (self.used < capacity) s: {
+                self.used += 1;
+                break :s self.used - 1;
+            } else s: {
+                const s = self.oldest;
+                self.oldest = (s + 1) % capacity;
+                _ = self.index.swapRemove(self.slots[s].ip);
+                break :s s;
+            };
+            self.index.putAssumeCapacity(ip, slot);
+            self.slots[slot] = entry(ip, name, expires_s);
+        }
+
+        /// `get` at a given time, on the clock `now` reads.
+        pub fn getAt(self: *Self, io: Io, ip: Ip, out: *Name, now_s: i64) ?[]const u8 {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const e = &self.slots[self.index.get(ip) orelse return null];
+            if (e.ambiguous or e.expires_s <= now_s) return null;
+            out.* = e.name;
+            return out.slice();
+        }
+
+        fn entry(ip: Ip, name: []const u8, expires_s: i64) Entry {
+            var e: Entry = .{ .ip = ip, .name = .{ .len = @intCast(name.len) }, .expires_s = expires_s, .ambiguous = false };
+            @memcpy(e.name.buf[0..name.len], name);
+            return e;
+        }
+
+        pub fn now(io: Io) i64 {
+            return Io.Clock.awake.now(io).toSeconds();
         }
     };
 }
@@ -228,22 +272,38 @@ test "fuzz: parsing arbitrary bytes never crashes" {
     }.run, .{ .corpus = &.{&sample_response} });
 }
 
-test "cache learns, replaces and evicts" {
+test "cache learns, expires and evicts" {
     const io = testing.io;
     var cache: NameCache(2) = try .init(testing.allocator);
     defer cache.deinit(testing.allocator);
     var name: Name = .{};
+    const example = pattern.parseIp("93.184.216.34").?;
 
     try testing.expectEqual(@as(usize, 2), cache.learn(io, &sample_response));
-    try testing.expectEqualStrings("www.example.com", cache.get(io, pattern.parseIp("93.184.216.34").?, &name).?);
+    try testing.expectEqualStrings("www.example.com", cache.get(io, example, &name).?);
 
-    cache.put(io, 1, "one.test");
-    try testing.expectEqual(@as(?[]const u8, null), cache.get(io, pattern.parseIp("93.184.216.34").?, &name));
-    cache.put(io, 1, "uno.test");
-    try testing.expectEqualStrings("uno.test", cache.get(io, 1, &name).?);
-    cache.put(io, 2, "two.test");
-    cache.put(io, 3, "three.test");
-    try testing.expectEqual(@as(?[]const u8, null), cache.get(io, 1, &name)); // oldest went first
-    try testing.expectEqualStrings("two.test", cache.get(io, 2, &name).?);
-    try testing.expectEqualStrings("three.test", cache.get(io, 3, &name).?);
+    const t = 1000;
+    cache.putAt(io, 1, "one.test", 0, t);
+    try testing.expectEqual(@as(?[]const u8, null), cache.get(io, example, &name)); // oldest went first
+    try testing.expectEqualStrings("one.test", cache.getAt(io, 1, &name, t + 59).?); // a TTL of 0 still lasts a minute
+    try testing.expectEqual(@as(?[]const u8, null), cache.getAt(io, 1, &name, t + 60));
+    cache.putAt(io, 1, "uno.test", 300, t + 60); // expired, so simply replaced
+    try testing.expectEqualStrings("uno.test", cache.getAt(io, 1, &name, t + 359).?);
+}
+
+test "an address shared by two live names has no name until both expire" {
+    const io = testing.io;
+    var cache: NameCache(4) = try .init(testing.allocator);
+    defer cache.deinit(testing.allocator);
+    var name: Name = .{};
+    const t = 1000;
+
+    cache.putAt(io, 7, "a.test", 100, t);
+    cache.putAt(io, 7, "a.test", 100, t + 50); // the same name only refreshes
+    try testing.expectEqualStrings("a.test", cache.getAt(io, 7, &name, t + 149).?);
+    cache.putAt(io, 7, "b.test", 300, t + 60);
+    try testing.expectEqual(@as(?[]const u8, null), cache.getAt(io, 7, &name, t + 61));
+    try testing.expectEqual(@as(?[]const u8, null), cache.getAt(io, 7, &name, t + 359));
+    cache.putAt(io, 7, "b.test", 300, t + 360);
+    try testing.expectEqualStrings("b.test", cache.getAt(io, 7, &name, t + 361).?);
 }

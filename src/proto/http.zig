@@ -66,16 +66,15 @@ fn statusCode(line: []const u8) Error!u16 {
 const testing = std.testing;
 
 test "CONNECT with Basic credentials" {
-    var r: Io.Reader = .fixed("HTTP/1.0 200 OK\r\nVia: test\r\n\r\ntunnel bytes");
-    var out: [256]u8 = undefined;
-    var w: Io.Writer = .fixed(&out);
-    try connect(&r, &w, .{ .name = .{ .host = "example.com", .port = 443 } }, .{ .username = "Aladdin", .password = "open sesame" });
-    try testing.expectEqualStrings(
-        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n" ++
+    var peer: @import("Lockstep.zig") = undefined;
+    peer.init(&.{.{
+        .expect = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n" ++
             "Proxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n",
-        w.buffered(),
-    );
-    try testing.expectEqualStrings("tunnel bytes", r.buffered());
+        .reply = "HTTP/1.0 200 OK\r\nVia: test\r\n\r\ntunnel bytes",
+    }});
+    try connect(&peer.reader, &peer.writer, .{ .name = .{ .host = "example.com", .port = 443 } }, .{ .username = "Aladdin", .password = "open sesame" });
+    try peer.expectDone();
+    try testing.expectEqualStrings("tunnel bytes", peer.reader.buffered());
 }
 
 test "status codes map to errors" {

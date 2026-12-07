@@ -104,6 +104,27 @@ test "no rule: direct" {
     try h.roundTrip("hello", "hello");
 }
 
+test "a half-close reaches the destination and the answer comes back" {
+    var h: Harness = undefined;
+    try h.start("{}", "");
+    defer h.stop();
+    h.echo.after_eof = true;
+    const io = h.io;
+    const conn = try h.connect();
+    defer conn.close(io);
+    try @import("stream.zig").writeAll(io, conn, "request");
+    try conn.shutdown(io, .send);
+    var got: [32]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        var data: [1][]u8 = .{got[len..]};
+        const n = try conn.read(io, &data);
+        if (n == 0) break;
+        len += n;
+    }
+    try testing.expectEqualStrings("request", got[0..len]);
+}
+
 test "block rule closes the connection" {
     var h: Harness = undefined;
     try h.start("{\"rules\":[{\"processes\":[\"curl\"],\"localhost\":true,\"action\":\"block\"}]}", "");
@@ -127,7 +148,7 @@ test "SOCKS5 with credentials, asked by name" {
     try h.start(cfg, "");
     defer h.stop();
     proxy.upstream = h.echo_server.address();
-    h.engine.names.put(io, h.origin.origin.dst, "echo.test");
+    h.engine.names.put(io, h.origin.origin.dst, "echo.test", 60);
 
     try h.roundTrip("through socks", "through socks");
     var target: [300]u8 = undefined;
@@ -176,7 +197,7 @@ test "chain HTTP -> SOCKS5, server speaks first, address sent when names are off
     var h: Harness = undefined;
     try h.start(cfg, "220 ready\r\n");
     defer h.stop();
-    h.engine.names.put(io, h.origin.origin.dst, "ignored.test");
+    h.engine.names.put(io, h.origin.origin.dst, "ignored.test", 60);
 
     try h.roundTrip("EHLO", "220 ready\r\nEHLO");
     var target: [300]u8 = undefined;

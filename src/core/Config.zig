@@ -15,10 +15,12 @@ pub const Flow = rule.Flow;
 arena: std.heap.ArenaAllocator,
 enabled: bool,
 proxies: []const Proxy,
-/// Index into `proxies` of the proxy a rule without a proxy id uses.
-default_proxy: ?usize,
 rules: []const Rule,
 relay: Relay,
+/// What happens to UDP that a rule sends to a proxy unable to carry it.
+udp_fallback: UdpFallback,
+
+pub const UdpFallback = enum { direct, block };
 
 pub const Endpoint = struct {
     kind: Kind,
@@ -64,6 +66,9 @@ pub const Decision = struct {
     verdict: Verdict,
     /// Index of the deciding rule; null when no rule matched.
     rule: ?usize = null,
+    /// The rule asked for a proxy that cannot carry this UDP flow, and
+    /// `verdict` is the configured fallback instead.
+    fallback: bool = false,
 };
 
 pub fn deinit(c: *Config) void {
@@ -79,18 +84,16 @@ pub fn decide(c: *const Config, f: Flow) Decision {
         .verdict = switch (c.rules[index].action) {
             .direct => .direct,
             .block => .block,
-            .proxy => |id| blk: {
-                const p = &c.proxies[if (id) |i| c.proxyIndex(i).? else c.default_proxy.?];
-                // UDP a proxy cannot carry goes direct rather than nowhere.
-                break :blk if (f.transport == .udp and !p.carriesUdp()) .direct else .{ .proxy = p };
-            },
+            .proxy => |i| if (f.transport == .udp and !c.proxies[i].carriesUdp()) return .{
+                .rule = index,
+                .fallback = true,
+                .verdict = switch (c.udp_fallback) {
+                    .direct => .direct,
+                    .block => .block,
+                },
+            } else .{ .proxy = &c.proxies[i] },
         },
     };
-}
-
-pub fn proxyIndex(c: *const Config, id: u32) ?usize {
-    for (c.proxies, 0..) |p, i| if (p.id == id) return i;
-    return null;
 }
 
 /// Whether any rule matches on host names, so DNS answers must be observed.
@@ -124,6 +127,7 @@ const Spec = struct {
     proxies: []const ProxySpec = &.{},
     rules: []const RuleSpec = &.{},
     relay: Relay = .{},
+    udp_fallback: UdpFallback = .direct,
 
     const ProxySpec = struct {
         id: u32,
@@ -160,20 +164,23 @@ pub fn parse(gpa: Allocator, json: []const u8, diag: *Diagnostic) ParseError!Con
         return error.InvalidConfig;
     };
 
-    var c: Config = .{
-        .arena = undefined,
+    const proxies = try compileProxies(a, spec.proxies, diag);
+    const default_proxy: ?u32 = if (spec.default_proxy) |id|
+        indexOf(proxies, id) orelse return fail(diag, "default_proxy {d} does not exist", .{id})
+    else if (proxies.len > 0) 0 else null;
+    return .{
+        .arena = arena,
         .enabled = spec.enabled,
-        .proxies = try compileProxies(a, spec.proxies, diag),
-        .default_proxy = null,
-        .rules = &.{},
+        .proxies = proxies,
+        .rules = try compileRules(a, proxies, default_proxy, spec.rules, diag),
         .relay = spec.relay,
+        .udp_fallback = spec.udp_fallback,
     };
-    if (spec.default_proxy) |id| {
-        c.default_proxy = c.proxyIndex(id) orelse return fail(diag, "default_proxy {d} does not exist", .{id});
-    } else if (c.proxies.len > 0) c.default_proxy = 0;
-    c.rules = try compileRules(a, &c, spec.rules, diag);
-    c.arena = arena;
-    return c;
+}
+
+fn indexOf(proxies: []const Proxy, id: u32) ?u32 {
+    for (proxies, 0..) |p, i| if (p.id == id) return @intCast(i);
+    return null;
 }
 
 fn fail(diag: *Diagnostic, comptime fmt: []const u8, args: anytype) error{InvalidConfig} {
@@ -217,7 +224,7 @@ fn compileProxies(a: Allocator, specs: []const Spec.ProxySpec, diag: *Diagnostic
     return proxies;
 }
 
-fn compileRules(a: Allocator, c: *const Config, specs: []const Spec.RuleSpec, diag: *Diagnostic) ParseError![]Rule {
+fn compileRules(a: Allocator, proxies: []const Proxy, default_proxy: ?u32, specs: []const Spec.RuleSpec, diag: *Diagnostic) ParseError![]Rule {
     const rules = try a.alloc(Rule, specs.len);
     for (specs, rules, 1..) |s, *r, n| {
         const hosts = try a.alloc(pattern.HostPattern, s.hosts.len);
@@ -229,12 +236,10 @@ fn compileRules(a: Allocator, c: *const Config, specs: []const Spec.RuleSpec, di
         const action: rule.Action = switch (s.action) {
             .direct => .direct,
             .block => .block,
-            .proxy => blk: {
-                if (s.proxy) |id| {
-                    if (c.proxyIndex(id) == null) return fail(diag, "rule {d}: proxy {d} does not exist", .{ n, id });
-                } else if (c.default_proxy == null) return fail(diag, "rule {d}: there is no proxy to use", .{n});
-                break :blk .{ .proxy = s.proxy };
-            },
+            .proxy => .{ .proxy = if (s.proxy) |id|
+                indexOf(proxies, id) orelse return fail(diag, "rule {d}: proxy {d} does not exist", .{ n, id })
+            else
+                default_proxy orelse return fail(diag, "rule {d}: there is no proxy to use", .{n}) },
         };
         r.* = .{
             .enabled = s.enabled,
@@ -296,11 +301,21 @@ test "parse and decide" {
     try testing.expectEqual(@as(u32, 3), c.decide(flow("/bin/curl", .tcp, "www.example.com")).verdict.proxy.id);
     try testing.expectEqual(@as(u32, 2), c.decide(flow("/bin/curl", .tcp, null)).verdict.proxy.id);
     try testing.expectEqual(@as(u32, 1), c.decide(flow("/bin/firefox", .udp, null)).verdict.proxy.id);
-    // An HTTP proxy cannot carry UDP: direct, but the rule still decided.
-    const dig = c.decide(flow("/bin/dig", .udp, null));
-    try testing.expectEqual(Verdict.direct, dig.verdict);
-    try testing.expectEqual(@as(?usize, 3), dig.rule);
+    // An HTTP proxy cannot carry UDP: the fallback applies, and the rule still decided.
+    try testing.expectEqual(Decision{ .verdict = .direct, .rule = 3, .fallback = true }, c.decide(flow("/bin/dig", .udp, null)));
     try testing.expectEqual(Decision{ .verdict = .direct }, c.decide(flow("/bin/other", .tcp, null)));
+}
+
+test "UDP a proxy cannot carry can be blocked instead" {
+    var diag: Diagnostic = .{};
+    var c = try parse(testing.allocator,
+        \\{"udp_fallback": "block",
+        \\ "proxies": [{ "id": 5, "type": "http", "host": "h", "port": 1 }],
+        \\ "rules": [{ "action": "proxy" }]}
+    , &diag);
+    defer c.deinit();
+    try testing.expectEqual(Decision{ .verdict = .block, .rule = 0, .fallback = true }, c.decide(flow("x", .udp, null)));
+    try testing.expectEqual(@as(u32, 5), c.decide(flow("x", .tcp, null)).verdict.proxy.id);
 }
 
 test "invalid configurations explain themselves" {
@@ -313,6 +328,8 @@ test "invalid configurations explain themselves" {
         .{ "{\"rules\":[{\"action\":\"block\",\"hosts\":[\"1.2.3.4/40\"]}]}", "rule 1: invalid host \"1.2.3.4/40\"" },
         .{ "{\"rules\":[{\"action\":\"block\",\"ports\":[\"0-x\"]}]}", "rule 1: invalid port \"0-x\"" },
         .{ "{\"default_proxy\":4}", "default_proxy 4 does not exist" },
+        .{ "{\"rules\":[{\"action\":\"proxy\",\"proxy\":3}]}", "rule 1: proxy 3 does not exist" },
+        .{ "{\"udp_fallback\":\"proxy\"}", "invalid JSON" },
         .{ "{\"proxies\":[{\"id\":2,\"type\":\"http\",\"host\":\"h\",\"port\":1},{\"id\":2,\"type\":\"http\",\"host\":\"h\",\"port\":1}]}", "proxy id 2 is used twice" },
     };
     for (cases) |case| {

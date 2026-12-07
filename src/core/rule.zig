@@ -22,10 +22,10 @@ pub const Protocol = enum {
     }
 };
 
-/// What happens to matching traffic. `proxy` names a proxy id; null means the
-/// default proxy.
+/// What happens to matching traffic. `proxy` is an index into the
+/// configuration's proxies, resolved when the configuration is loaded.
 pub const Action = union(enum) {
-    proxy: ?u32,
+    proxy: u32,
     direct,
     block,
 };
@@ -146,7 +146,7 @@ test "protocol, enabled flag and first match" {
     const rules = [_]Rule{
         .{ .protocol = .udp, .action = .block },
         .{ .enabled = false, .action = .block },
-        .{ .action = .{ .proxy = 7 } },
+        .{ .action = .{ .proxy = 0 } },
     };
     try testing.expectEqual(@as(?usize, 2), firstMatch(&rules, flow("x", "1.2.3.4", 1, null)));
     try testing.expectEqual(@as(?usize, null), firstMatch(rules[0..2], flow("x", "1.2.3.4", 1, null)));

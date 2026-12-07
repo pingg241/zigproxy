@@ -24,8 +24,8 @@ portable userspace code shared by all platforms.
 
 | Platform | Redirect | Origin lookup |
 |---|---|---|
-| Linux | cgroup `connect4/6` eBPF rewrites the destination to the relay; programs are assembled in Zig at compile time (no clang, libbpf or BTF) | eBPF map keyed by the relay-side socket; pid from the program, exe from `/proc` |
-| Windows | WinDivert packet reflection, loaded at run time with `std.DynLib` | NAT table keyed by the app's source port; pid from the TCP table |
+| Linux | cgroup `connect4/6` eBPF rewrites the destination to the relay; programs are assembled in Zig at compile time (no clang, libbpf or BTF) | eBPF map keyed by the app socket's local address and port, which is exactly the relay's peer; pid from the program, exe from `/proc` |
+| Windows | WinDivert packet reflection, loaded at run time with `std.DynLib` | NAT table keyed by (family, original destination address, app source port), which is the relay's peer after reflection; pid from the TCP table |
 | macOS (compile-checked only) | pf `rdr` | `DIOCNATLOOK`, pid via libproc |
 
 ## Modules
@@ -38,18 +38,46 @@ the ones to its left.
   Pure, allocation-free at decision time.
 - **proto**: SOCKS5 and HTTP CONNECT handshakes over any `std.Io.Reader` and
   `Writer`, so they are tested against fixed buffers. A plain proxy is a
-  chain of one hop; SOCKS5 greeting, auth and request go in one round trip.
+  chain of one hop. Each SOCKS5 phase (greeting, auth, request) waits for
+  its reply, as RFC 1928 requires; tests run against a scripted peer that
+  refuses bytes sent out of turn.
 - **engine**: the relay, dialing, the pump, and configuration reload. The
   configuration is an immutable snapshot swapped under a reference count, so
   a reload never pauses traffic and in-flight connections keep their rules.
 - **platform**: the per-OS redirect and origin lookup behind one small
   interface (`Relay.Origins`).
 
+## Windows NAT entries
+
+An entry is made when the app's SYN is reflected and lives until both
+sides have closed, plus a TIME_WAIT hold so late packets still translate.
+If a new SYN arrives for a key that is still live with a different
+original destination, the new connection is passed through untouched and
+logged, rather than overwriting an entry another connection depends on.
+
+## Host names
+
+Names come from DNS answers observed on their way to applications. An
+address keeps its name for the answer's TTL, but at least 60 seconds. An
+address that answers for two different names while both are valid (a CDN,
+shared hosting) has no name until they expire, so a name rule is never
+applied to the wrong site; address rules still apply. A proxy is sent a
+name only when there is one.
+
+## UDP
+
+Only a single SOCKS5 proxy can carry UDP. When a rule sends UDP to a proxy
+that cannot (HTTP, or a chain), `udp_fallback` decides: `direct` (the
+default, as ProxyBridge does) or `block`. Either way the fallback is logged
+with the rule that caused it.
+
 ## Timeouts
 
 No socket operation is given a timeout of its own (not every `std.Io`
 implements one; Windows does not). A dial races one timer and the loser is
-canceled; the pump watches for silence and cancels both copies.
+canceled; the pump watches for silence and cancels both copies. If the
+race cannot be started (no concurrency available), the connection is
+refused rather than dialed without a deadline.
 
 ## Tests
 

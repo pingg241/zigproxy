@@ -16,7 +16,7 @@ pub const Upstream = struct {
     early: []const u8,
 };
 
-pub const Error = error{ Blocked, InvalidProxyHost } ||
+pub const Error = error{ Blocked, InvalidProxyHost, ConcurrencyUnavailable } ||
     net.HostName.ConnectError ||
     proto.tunnel.HandshakeError ||
     net.Stream.Reader.Error ||
@@ -25,7 +25,8 @@ pub const Error = error{ Blocked, InvalidProxyHost } ||
 
 /// `dial`, given up on after `timeout`. The whole attempt (resolving,
 /// connecting, every handshake) races one timer, and the loser is canceled:
-/// no socket operation needs a timeout of its own.
+/// no socket operation needs a timeout of its own. When the race cannot be
+/// run, the dial is refused rather than attempted without a deadline.
 pub fn dialWithin(io: Io, timeout: Io.Duration, verdict: Config.Verdict, flow: core.rule.Flow, buffer: []u8) Error!Upstream {
     const Race = union(enum) {
         dialed: Error!Upstream,
@@ -38,8 +39,8 @@ pub fn dialWithin(io: Io, timeout: Io.Duration, verdict: Config.Verdict, flow: c
         .dialed => |r| if (r) |u| u.stream.close(io) else |_| {},
         .expired => {},
     };
-    race.concurrent(.dialed, dial, .{ io, verdict, flow, buffer }) catch return dial(io, verdict, flow, buffer);
-    race.concurrent(.expired, Io.sleep, .{ io, timeout, .awake }) catch {};
+    try race.concurrent(.expired, Io.sleep, .{ io, timeout, .awake });
+    try race.concurrent(.dialed, dial, .{ io, verdict, flow, buffer });
     return switch (try race.await()) {
         .dialed => |r| r,
         .expired => error.Timeout,
@@ -90,4 +91,16 @@ pub fn connect(io: Io, peer: Peer) net.HostName.ConnectError!net.Stream {
         .address => |a| a.connect(io, options),
         .name => |n| n.host.connect(io, n.port, options),
     };
+}
+
+test "without concurrency the dial is refused, not run without a deadline" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var buffer: [64]u8 = undefined;
+    const flow: core.rule.Flow = .{ .transport = .tcp, .dst = pattern.parseIp("127.0.0.1").?, .port = 9 };
+    try std.testing.expectError(
+        error.ConcurrencyUnavailable,
+        dialWithin(threaded.io(), .fromSeconds(1), .direct, flow, &buffer),
+    );
 }

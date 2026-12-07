@@ -69,17 +69,22 @@ pub const Silent = struct {
 pub const Echo = struct {
     /// Sent as soon as a client connects, before any echoing.
     banner: []const u8 = "",
+    /// Answer only once the client has finished sending (seen EOF), with
+    /// everything it sent: proves a half-close reached the destination.
+    after_eof: bool = false,
 
     pub fn handle(e: *Echo, io: Io, conn: net.Stream) void {
         var w = conn.writer(io, &.{});
         w.interface.writeAll(e.banner) catch return;
         var buf: [4096]u8 = undefined;
-        while (true) {
-            var data: [1][]u8 = .{&buf};
+        var len: usize = 0;
+        while (len < buf.len) {
+            var data: [1][]u8 = .{buf[len..]};
             const n = conn.read(io, &data) catch return;
-            if (n == 0) return;
-            w.interface.writeAll(buf[0..n]) catch return;
+            if (n == 0) break;
+            if (e.after_eof) len += n else w.interface.writeAll(buf[0..n]) catch return;
         }
+        w.interface.writeAll(buf[0..len]) catch return;
     }
 
     pub const Running = Server(Echo, handle);
@@ -145,10 +150,13 @@ pub const Proxy = struct {
 
     const HandshakeError = error{Refused} || Io.Reader.Error || Io.Reader.DelimiterError || Io.Writer.Error;
 
+    /// Strict about turn-taking, like a minimal server that reads one phase
+    /// at a time: a client that sends ahead of an answer is dropped.
     fn socks5Handshake(p: *Proxy, io: Io, r: *Io.Reader, w: *Io.Writer) HandshakeError!net.IpAddress {
         const head = try r.takeArray(2);
         if (head[0] != 5) return error.Refused;
         const methods = try r.take(head[1]);
+        try expectTurn(r);
         const want: u8 = if (p.username != null) 2 else 0;
         if (std.mem.indexOfScalar(u8, methods, want) == null) {
             try w.writeAll(&.{ 5, 0xff });
@@ -156,17 +164,17 @@ pub const Proxy = struct {
             return error.Refused;
         }
         try w.writeAll(&.{ 5, want });
+        try w.flush();
         if (want == 2) {
             _ = try r.takeByte();
             const user = try r.take(try r.takeByte());
             const user_ok = std.mem.eql(u8, user, p.username.?);
             const pass = try r.take(try r.takeByte());
             const ok = user_ok and std.mem.eql(u8, pass, p.password orelse "");
+            try expectTurn(r);
             try w.writeAll(&.{ 1, @intFromBool(!ok) });
-            if (!ok) {
-                try w.flush();
-                return error.Refused;
-            }
+            try w.flush();
+            if (!ok) return error.Refused;
         }
         const req = try r.takeArray(4);
         if (req[1] != 1) return error.Refused;
@@ -193,6 +201,10 @@ pub const Proxy = struct {
             else => return error.Refused,
         }
         return p.upstream orelse dest;
+    }
+
+    fn expectTurn(r: *Io.Reader) error{Refused}!void {
+        if (r.bufferedLen() != 0) return error.Refused;
     }
 
     fn httpHandshake(p: *Proxy, io: Io, r: *Io.Reader, w: *Io.Writer) HandshakeError!net.IpAddress {

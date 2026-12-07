@@ -117,12 +117,12 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     const decision = config.decide(flow);
     const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict };
 
+    if (decision.verdict == .block) return log.info("{f}", .{desc});
+
     var buffer: [proto_head_max]u8 = undefined;
     const timeout: Io.Duration = .fromMilliseconds(config.relay.handshake_timeout_ms);
-    const upstream = dial.dialWithin(io, timeout, decision.verdict, flow, &buffer) catch |err| {
-        if (err == error.Blocked) log.info("{f}", .{desc}) else log.warn("{f}: {t}", .{ desc, err });
-        return;
-    };
+    const upstream = dial.dialWithin(io, timeout, decision.verdict, flow, &buffer) catch |err|
+        return log.warn("{f}: {t}", .{ desc, err });
     defer upstream.stream.close(io);
     log.info("{f}", .{desc});
 
