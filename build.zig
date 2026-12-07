@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     //   core    rules, configuration, DNS learning (no I/O)
     //   proto   proxy handshakes over any reader/writer
     //   engine  the relay: accepting, deciding, dialing, pumping
+    //   platform  per-OS interception feeding the relay
     const core = b.addModule("core", .{ .root_source_file = b.path("src/core/root.zig"), .target = target });
     const proto = b.addModule("proto", .{
         .root_source_file = b.path("src/proto/root.zig"),
@@ -23,13 +24,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = engine_imports,
     });
+    const platform_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "core", .module = core },
+        .{ .name = "engine", .module = engine },
+    };
+    const platform = b.addModule("platform", .{
+        .root_source_file = b.path("src/platform/root.zig"),
+        .target = target,
+        .imports = platform_imports,
+    });
     // Test doubles: echo server and mock proxies.
     const mock = b.createModule(.{ .root_source_file = b.path("src/testing/mock.zig"), .target = target });
 
     // Every suite is its own test binary and its own step, so a crash in one
     // cannot hide the results of the others: `zig build test` runs them all
     // and reports each failure separately.
-    const suites = [_]struct { name: []const u8, root: []const u8, imports: []const std.Build.Module.Import }{
+    const suites = [_]struct { name: []const u8, root: []const u8, imports: []const std.Build.Module.Import, os: ?std.Target.Os.Tag = null }{
         .{ .name = "glob", .root = "src/core/glob.zig", .imports = &.{} },
         .{ .name = "pattern", .root = "src/core/pattern.zig", .imports = &.{} },
         .{ .name = "rule", .root = "src/core/rule.zig", .imports = &.{} },
@@ -42,12 +52,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "proto", .module = proto },
             .{ .name = "mock", .module = mock },
         } },
+        .{ .name = "ebpf", .root = "src/platform/linux/ebpf.zig", .imports = &.{}, .os = .linux },
+        .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{}, .os = .linux },
+        .{ .name = "linux", .root = "src/platform/root.zig", .imports = platform_imports, .os = .linux },
     };
     const test_all = b.step("test", "Run every test suite");
     // Compiles everything without running it: the gate for targets this
     // machine cannot execute (macOS from Linux, for one).
     const check = b.step("check", "Compile every artifact and test suite");
     for (suites) |s| {
+        if (s.os) |os| if (target.result.os.tag != os) continue;
         const t = b.addTest(.{
             .name = s.name,
             .root_module = b.createModule(.{
@@ -63,5 +77,5 @@ pub fn build(b: *std.Build) void {
         test_all.dependOn(&run.step);
         check.dependOn(&t.step);
     }
-    _ = engine;
+    _ = platform;
 }
