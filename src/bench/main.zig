@@ -104,15 +104,22 @@ const Sample = struct {
 const max_reps = 9;
 
 const Cell = struct {
-    samples: [max_reps]Sample = undefined,
+    /// Every run in order; null where the run failed.
+    runs: [max_reps]?Sample = undefined,
     len: usize = 0,
-    failed: bool = false,
 
-    /// The median over the runs of `f(sample)`, or null if none ran.
+    fn failures(c: *const Cell) usize {
+        var k: usize = 0;
+        for (c.runs[0..c.len]) |r| k += @intFromBool(r == null);
+        return k;
+    }
+
+    /// The median over the runs that worked of `f(sample)`, or null if
+    /// none did.
     fn median(c: *const Cell, f: *const fn (Sample) ?f64) ?f64 {
         var v: [max_reps]f64 = undefined;
         var k: usize = 0;
-        for (c.samples[0..c.len]) |s| if (f(s)) |x| {
+        for (c.runs[0..c.len]) |r| if (r) |s| if (f(s)) |x| {
             v[k] = x;
             k += 1;
         };
@@ -184,51 +191,61 @@ pub fn main(init: std.process.Init) !u8 {
     var cells: [scenarios.len][steps.len]Cell = @splat(@splat(.{}));
     var memory: [scenarios.len]Memory = @splat(.{});
 
-    for (scenarios, 0..) |sc, si| {
-        std.debug.print("== {s}\n", .{sc.name});
-        var running: ?Running = null;
-        if (sc.rule) |rule| {
-            var json_buf: [512]u8 = undefined;
-            const json = try std.fmt.bufPrint(&json_buf,
-                \\{{"proxies": [{{"id": 1, "name": "socks", "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
-                \\  "rules": [
-                \\    {{"processes": ["{s}*"], "ports": ["{d}"], "localhost": true, "action": "block"}},
-                \\    {{"processes": ["{s}*"], "localhost": true, "action": "{s}"}}
-                \\  ],
-                \\  "relay": {{"tcp_port": {d}}}}}
-            , .{ socks_port, client_name, probe_server.address().getPort(), client_name, if (rule == .direct) "direct" else "proxy", relay_port });
-            running = Running.start(io, &scope, json, probe_server.address()) catch |err| {
-                std.debug.print("zigproxy did not start intercepting: {t}\n", .{err});
-                return 1;
-            };
-            memory[si].idle_rss = running.?.usage(io).rss;
-        }
-        defer if (running) |*r| r.stop(io);
+    const at: Addresses = .{
+        .bulk = bulk_server.address(),
+        .echo = echo_server.address(),
+        .once = once_server.address(),
+        .udp_echo = udp_echo_server.address(),
+        .udp_sink = sink.address(),
+        .socks_port = socks_port,
+    };
 
-        for (steps, 0..) |step, ti| {
-            if (step.zigproxy_only and running == null) continue;
-            if (step.udp and sc.socks_in_app) continue;
-            const cell = &cells[si][ti];
-            const n = if (step.once) 1 else reps;
-            for (0..n) |_| {
-                const s = measure(io, if (running) |*r| r else null, &scope, sc, step, quick, .{
-                    .bulk = bulk_server.address(),
-                    .echo = echo_server.address(),
-                    .once = once_server.address(),
-                    .udp_echo = udp_echo_server.address(),
-                    .udp_sink = sink.address(),
-                    .socks_port = socks_port,
-                }, &sink) catch |err| {
-                    std.debug.print("  {s} x{d}: failed: {t}\n", .{ step.workload, step.streams, err });
-                    cell.failed = true;
-                    break;
+    // Round by round, every setup in each round, so that a slow patch on a
+    // shared machine lands on all four rather than on one.
+    for (0..reps) |round| {
+        for (scenarios, 0..) |sc, si| {
+            std.debug.print("== round {d} of {d}: {s}\n", .{ round + 1, reps, sc.name });
+            var running: ?Running = null;
+            if (sc.rule) |rule| {
+                var json_buf: [512]u8 = undefined;
+                const json = try std.fmt.bufPrint(&json_buf,
+                    \\{{"proxies": [{{"id": 1, "name": "socks", "type": "socks5", "host": "127.0.0.1", "port": {d}}}],
+                    \\  "rules": [
+                    \\    {{"processes": ["{s}*"], "ports": ["{d}"], "localhost": true, "action": "block"}},
+                    \\    {{"processes": ["{s}*"], "localhost": true, "action": "{s}"}}
+                    \\  ],
+                    \\  "relay": {{"tcp_port": {d}}}}}
+                , .{ socks_port, client_name, probe_server.address().getPort(), client_name, if (rule == .direct) "direct" else "proxy", relay_port });
+                running = Running.start(io, &scope, json, probe_server.address()) catch |err| {
+                    std.debug.print("zigproxy did not start intercepting: {t}\n", .{err});
+                    return 1;
                 };
-                cell.samples[cell.len] = s;
-                cell.len += 1;
-                std.debug.print("  {s} x{d}: {d} ms\n", .{ step.workload, step.streams, s.ns / std.time.ns_per_ms });
+                if (round == 0) memory[si].idle_rss = running.?.usage(io).rss;
             }
+            defer if (running) |*r| r.stop(io);
+
+            // One smaller, uncounted run of each test first.
+            if (round == 0) {
+                for (steps) |step| {
+                    if (step.once or skip(sc, step)) continue;
+                    if (measure(io, if (running) |*r| r else null, &scope, sc, step, true, at, &sink)) |_| {} else |err|
+                        std.debug.print("  warm-up {s} x{d}: failed: {t}\n", .{ step.workload, step.streams, err });
+                }
+            }
+
+            for (steps, 0..) |step, ti| {
+                if (skip(sc, step) or (step.once and round > 0)) continue;
+                const cell = &cells[si][ti];
+                const s: ?Sample = measure(io, if (running) |*r| r else null, &scope, sc, step, quick, at, &sink) catch |err| blk: {
+                    std.debug.print("  {s} x{d}: failed: {t}\n", .{ step.workload, step.streams, err });
+                    break :blk null;
+                };
+                cell.runs[cell.len] = s;
+                cell.len += 1;
+                if (s) |v| std.debug.print("  {s} x{d}: {d} ms\n", .{ step.workload, step.streams, v.ns / std.time.ns_per_ms });
+            }
+            if (running) |*r| memory[si].peak_rss = @max(memory[si].peak_rss, r.usage(io).peak_rss);
         }
-        if (running) |*r| memory[si].peak_rss = r.usage(io).peak_rss;
     }
 
     var out_buf: [4096]u8 = undefined;
@@ -236,6 +253,11 @@ pub fn main(init: std.process.Init) !u8 {
     try report(&out.interface, &cells, &memory, quick, reps);
     try out.interface.flush();
     return 0;
+}
+
+/// Whether a test does not apply to a setup.
+fn skip(sc: Scenario, step: Step) bool {
+    return (step.zigproxy_only and sc.rule == null) or (step.udp and sc.socks_in_app);
 }
 
 const Addresses = struct {
@@ -414,7 +436,8 @@ const cost = [_]Metric{
 
 fn report(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell, memory: *const [scenarios.len]Memory, quick: bool, reps: usize) !void {
     try w.print("### zigproxy benchmark: {t} {t}, {d} CPUs{s}\n\n", .{ builtin.cpu.arch, builtin.os.tag, std.Thread.getCpuCount() catch 0, if (quick) ", quick run" else "" });
-    try w.print("Loopback, median of {d} runs ({d} for held connections). " ++
+    try w.print("Loopback, median of {d} runs ({d} for held connections); the setups take turns round by round, " ++
+        "after one smaller warm-up run of each test. " ++
         "Sizes: {s}.\n\n", .{ reps, 1, if (quick) "256 MiB per transfer, 300 connections, 3000 round trips" else "1 GiB per transfer, 2000 connections, 20000 round trips" });
     try w.writeAll("| | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |\n|---|---:|---:|---:|---:|\n");
     for (traffic) |m| try row(w, cells, m, &.{ 0, 1, 2, 3 });
@@ -425,6 +448,33 @@ fn report(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell, memory: *
     for ([_]usize{ 2, 3 }) |si| try w.print(" {d:.1} |", .{@as(f64, @floatFromInt(memory[si].idle_rss)) / MiB});
     try w.writeAll("\n| Peak memory over the run (MiB) |");
     for ([_]usize{ 2, 3 }) |si| try w.print(" {d:.1} |", .{@as(f64, @floatFromInt(memory[si].peak_rss)) / MiB});
+    try w.writeAll("\n\n<details><summary>Every run, in order</summary>\n\n");
+    try w.writeAll("| | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |\n|---|---|---|---|---|\n");
+    for (traffic) |m| try runs(w, cells, m);
+    try w.writeAll("\n</details>\n");
+}
+
+fn runs(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell, m: Metric) !void {
+    try w.print("| {s} |", .{m.label});
+    for (0..scenarios.len) |si| {
+        const cell = &cells[si][m.step];
+        if (cell.len == 0) {
+            try w.writeAll(" — |");
+            continue;
+        }
+        for (cell.runs[0..cell.len], 0..) |r, k| {
+            try w.writeAll(if (k == 0) " " else ", ");
+            const v = if (r) |sample| m.f(sample) else null;
+            if (r == null) {
+                try w.writeAll("failed");
+            } else if (v) |x| switch (m.precision) {
+                0 => try w.print("{d:.0}", .{x}),
+                1 => try w.print("{d:.1}", .{x}),
+                else => try w.print("{d:.2}", .{x}),
+            } else try w.writeAll("—");
+        }
+        try w.writeAll(" |");
+    }
     try w.writeAll("\n");
 }
 
@@ -438,8 +488,10 @@ fn row(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell, m: Metric, c
                 1 => try w.print(" {d:.1}", .{v}),
                 else => try w.print(" {d:.2}", .{v}),
             }
-            try w.writeAll(if (cell.failed) " (some runs failed) |" else " |");
-        } else try w.writeAll(if (cell.failed) " failed |" else " — |");
+            const failed = cell.failures();
+            if (failed > 0) try w.print(" ({d} of {d} runs failed)", .{ failed, cell.len });
+            try w.writeAll(" |");
+        } else try w.writeAll(if (cell.len > 0) " all runs failed |" else " — |");
     }
     try w.writeAll("\n");
 }

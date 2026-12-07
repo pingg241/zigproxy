@@ -76,7 +76,16 @@ pub fn main(init: std.process.Init) u8 {
         .@"udp-flood" => udpFlood(io, w, args),
     };
     result catch |err| {
-        std.debug.print("{t}: {t}\n", .{ args.workload, err });
+        std.debug.print("{t}: {t} during {s}: ", .{ args.workload, err, phase });
+        if (last.socks_reply) |code| {
+            std.debug.print("the proxy answered {d}\n", .{code});
+        } else if (last.closed) {
+            std.debug.print("closed by the other end\n", .{});
+        } else if (last.os == Socket.timed_out) {
+            std.debug.print("timed out\n", .{});
+        } else {
+            std.debug.print("OS error {d}\n", .{last.os});
+        }
         return switch (err) {
             error.OutOfMemory, error.Setup => 2,
             else => 3,
@@ -89,6 +98,12 @@ pub fn main(init: std.process.Init) u8 {
 
 const Error = error{ Setup, Connect, Transfer, OutOfMemory, WriteFailed };
 
+/// Where the program was and what the last failed socket call saw, for the
+/// error report. Shared by the streams without locking: when several fail,
+/// any one of them explains the failure.
+var phase: []const u8 = "setup";
+var last: struct { os: u32 = 0, closed: bool = false, socks_reply: ?u8 = null } = .{};
+
 fn nowNs(io: Io) u64 {
     return @intCast(Io.Clock.awake.now(io).toNanoseconds());
 }
@@ -99,6 +114,7 @@ fn open(a: Args) Error!Socket {
     errdefer s.close();
     // Nothing here waits for long: silence means something broke.
     if (!s.recvTimeout(if (a.workload == .hold) 5_000 else 30_000)) return error.Setup;
+    phase = "connect";
     if (a.socks == 0) {
         if (!s.connect(a.dst)) return error.Connect;
         return s;
@@ -106,16 +122,24 @@ fn open(a: Args) Error!Socket {
     const proxy: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = a.socks } };
     if (!s.connect(proxy)) return error.Connect;
     // One phase at a time, as a strict server expects.
+    phase = "SOCKS5 greeting";
     try s.sendAll(&.{ 5, 1, 0 });
     var reply: [10]u8 = undefined;
     try s.recvExact(reply[0..2]);
-    if (reply[0] != 5 or reply[1] != 0) return error.Connect;
+    if (reply[0] != 5 or reply[1] != 0) return refused(reply[1]);
+    phase = "SOCKS5 connect";
     const d = a.dst.ip4;
     const port = d.port;
     try s.sendAll(&.{ 5, 1, 0, 1, d.bytes[0], d.bytes[1], d.bytes[2], d.bytes[3], @intCast(port >> 8), @truncate(port) });
     try s.recvExact(&reply);
-    if (reply[1] != 0) return error.Connect;
+    if (reply[1] != 0) return refused(reply[1]);
     return s;
+}
+
+/// A SOCKS5 reply that said no.
+fn refused(code: u8) Error {
+    last = .{ .socks_reply = code };
+    return error.Connect;
 }
 
 fn probe(w: *Io.Writer, a: Args) Error!void {
@@ -152,6 +176,7 @@ fn bulk(io: Io, w: *Io.Writer, a: Args) Error!void {
 fn transfer(a: Args, bytes: u64) Error!void {
     const s = try open(a);
     defer s.close();
+    phase = "transfer";
     var head: [header_len]u8 = undefined;
     head[0] = @backingInt(@as(Op, if (a.workload == .upload) .upload else .download));
     std.mem.writeInt(u64, head[1..9], bytes, .big);
@@ -183,6 +208,7 @@ fn connect(io: Io, gpa: std.mem.Allocator, w: *Io.Writer, a: Args) Error!void {
         const t0 = nowNs(io);
         const s = try open(a);
         defer s.close();
+        phase = "first byte";
         try s.sendAll("x");
         var b: [1]u8 = undefined;
         try s.recvExact(&b);
@@ -200,6 +226,7 @@ fn rr(io: Io, gpa: std.mem.Allocator, w: *Io.Writer, a: Args) Error!void {
     defer gpa.free(samples);
     const s = try open(a);
     defer s.close();
+    phase = "round trips";
     // The first round trip includes setting the connection up: not counted.
     try s.sendAll("x");
     var b: [1]u8 = undefined;
@@ -321,6 +348,14 @@ fn ok(rc: usize) ?usize {
     return if (linux.errno(rc) == .SUCCESS) rc else null;
 }
 
+/// `ok`, noting the error for the report.
+fn sys(rc: usize) ?usize {
+    const e = linux.errno(rc);
+    if (e == .SUCCESS) return rc;
+    last = .{ .os = @backingInt(e) };
+    return null;
+}
+
 const Kind = enum { stream, dgram };
 
 /// Blocking sockets straight from the system, so that a benchmark measures
@@ -340,7 +375,13 @@ const Socket = switch (builtin.os.tag) {
             extern "ws2_32" fn setsockopt(s: usize, level: i32, name: i32, value: [*]const u8, len: i32) callconv(.winapi) i32;
             extern "ws2_32" fn shutdown(s: usize, how: i32) callconv(.winapi) i32;
             extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) i32;
+            extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
         };
+        const timed_out = 10060; // WSAETIMEDOUT
+
+        fn failed() void {
+            last = .{ .os = @bitCast(c.WSAGetLastError()) };
+        }
 
         fn startup() ?void {
             var data: [512]u8 align(8) = undefined;
@@ -349,18 +390,26 @@ const Socket = switch (builtin.os.tag) {
         fn open(dst: net.IpAddress, kind: Kind) ?@This() {
             const af: i32 = if (dst == .ip4) ws2.AF.INET else ws2.AF.INET6;
             const raw = c.socket(af, if (kind == .stream) ws2.SOCK.STREAM else ws2.SOCK.DGRAM, 0);
-            return if (raw == invalid) null else .{ .raw = raw };
+            if (raw == invalid) {
+                failed();
+                return null;
+            }
+            return .{ .raw = raw };
         }
         fn close(s: @This()) void {
             _ = c.closesocket(s.raw);
         }
         fn connect(s: @This(), a: net.IpAddress) bool {
             const sa: SockAddr(ws2) = .of(a);
-            return c.connect(s.raw, sa.ptr(), @intCast(sa.len)) == 0;
+            if (c.connect(s.raw, sa.ptr(), @intCast(sa.len)) == 0) return true;
+            failed();
+            return false;
         }
         fn send(s: @This(), msg: []const u8) ?usize {
             const n = c.send(s.raw, msg.ptr, @intCast(@min(msg.len, 1 << 30)), 0);
-            return if (n > 0) @intCast(n) else null;
+            if (n > 0) return @intCast(n);
+            failed();
+            return null;
         }
         fn sendTo(s: @This(), a: net.IpAddress, msg: []const u8) bool {
             const sa: SockAddr(ws2) = .of(a);
@@ -368,7 +417,9 @@ const Socket = switch (builtin.os.tag) {
         }
         fn recv(s: @This(), buf: []u8) ?usize {
             const n = c.recv(s.raw, buf.ptr, @intCast(@min(buf.len, 1 << 30)), 0);
-            return if (n > 0) @intCast(n) else null;
+            if (n > 0) return @intCast(n);
+            if (n == 0) last = .{ .closed = true } else failed();
+            return null;
         }
         fn recvTimeout(s: @This(), ms: u32) bool {
             const SOL_SOCKET = 0xffff;
@@ -384,11 +435,13 @@ const Socket = switch (builtin.os.tag) {
     else => struct {
         fd: linux.fd_t,
 
+        const timed_out = @backingInt(linux.E.AGAIN);
+
         fn startup() ?void {}
         fn open(dst: net.IpAddress, kind: Kind) ?@This() {
             const af: u32 = if (dst == .ip4) linux.AF.INET else linux.AF.INET6;
             const t: u32 = if (kind == .stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-            const fd = ok(linux.socket(af, t | linux.SOCK.CLOEXEC, 0)) orelse return null;
+            const fd = sys(linux.socket(af, t | linux.SOCK.CLOEXEC, 0)) orelse return null;
             return .{ .fd = @intCast(fd) };
         }
         fn close(s: @This()) void {
@@ -396,10 +449,10 @@ const Socket = switch (builtin.os.tag) {
         }
         fn connect(s: @This(), a: net.IpAddress) bool {
             const sa: SockAddr(linux) = .of(a);
-            return ok(linux.connect(s.fd, sa.ptr(), sa.len)) != null;
+            return sys(linux.connect(s.fd, sa.ptr(), sa.len)) != null;
         }
         fn send(s: @This(), msg: []const u8) ?usize {
-            const n = ok(linux.sendto(s.fd, msg.ptr, msg.len, linux.MSG.NOSIGNAL, null, 0)) orelse return null;
+            const n = sys(linux.sendto(s.fd, msg.ptr, msg.len, linux.MSG.NOSIGNAL, null, 0)) orelse return null;
             return if (n > 0) n else null;
         }
         fn sendTo(s: @This(), a: net.IpAddress, msg: []const u8) bool {
@@ -407,8 +460,10 @@ const Socket = switch (builtin.os.tag) {
             return ok(linux.sendto(s.fd, msg.ptr, msg.len, 0, sa.ptr(), sa.len)) == msg.len;
         }
         fn recv(s: @This(), buf: []u8) ?usize {
-            const n = ok(linux.recvfrom(s.fd, buf.ptr, buf.len, 0, null, null)) orelse return null;
-            return if (n > 0) n else null;
+            const n = sys(linux.recvfrom(s.fd, buf.ptr, buf.len, 0, null, null)) orelse return null;
+            if (n > 0) return n;
+            last = .{ .closed = true };
+            return null;
         }
         fn recvTimeout(s: @This(), ms: u32) bool {
             // SOL_SOCKET and SO_RCVTIMEO as on x86_64 and aarch64.

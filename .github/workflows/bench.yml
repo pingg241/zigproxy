@@ -56,7 +56,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then as_root=(sudo -E env "PATH=$PATH"); fi
           "${as_root[@]}" zig build bench -Doptimize=ReleaseSafe -Dbench-quick=${{ inputs.quick == true }} ${WINDIVERT_ARG:-} | tee bench.md
-          cat bench.md >> "$GITHUB_STEP_SUMMARY"
+          { echo "Commit \`${GITHUB_SHA::7}\` on the ${ImageOS:-unknown} runner image ${ImageVersion:-}."; echo; cat bench.md; } >> "$GITHUB_STEP_SUMMARY"
       - name: Unload WinDivert
         if: always() && runner.os == 'Windows'
         run: sc.exe stop WinDivert; exit 0
