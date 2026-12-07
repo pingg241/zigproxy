@@ -70,15 +70,15 @@ system's own /etc/pf.conf does; a run refuses to start otherwise.
     { "processes": ["dig"], "protocol": "udp", "localhost": true, "action": "direct" }
   ],
   "udp_fallback": "block",
-  "relay": { "tcp_port": 24010, "udp_port": 24011, "udp_max_sessions": 256 }
+  "relay": { "tcp_port": 24010, "udp_max_sessions": 256 }
 }
 ```
 
 **Proxies.** `socks5` and `http` (CONNECT) take an optional `username` and
 `password`. A `chain` lists 2 to 6 proxy ids, first hop first. With
 `send_domain` (the default), a proxy is given the host name the
-application looked up, while that answer's TTL lasts, instead of the
-address.
+application looked up for a TCP connection, while that answer's TTL lasts,
+instead of the address; UDP is always sent to the address.
 
 **Rules** are checked in order and the first match wins; traffic no rule
 matches goes direct. Every field but `action` is optional, and a field
@@ -102,7 +102,8 @@ rule sends UDP to an HTTP proxy or a chain, `udp_fallback` decides: `block`
 (the default; a warning at load and per flow says how to change it) or
 `direct`.
 
-**Relay.** `tcp_port` and `udp_port` are where the relay listens.
+**Relay.** `tcp_port` is where the TCP relay listens; the UDP relay takes
+whatever free port the system gives it, so it needs none configured.
 `handshake_timeout_ms` (10000) bounds reaching a destination or proxy;
 `tcp_idle_timeout_s` (300) and `udp_idle_timeout_s` (60) end silent
 connections and flows; beyond `udp_max_sessions` (256) new UDP flows are

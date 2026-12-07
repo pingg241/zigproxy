@@ -56,7 +56,6 @@ pub const Proxy = struct {
 
 pub const Relay = struct {
     tcp_port: u16 = 24010,
-    udp_port: u16 = 24011,
     handshake_timeout_ms: u32 = 10_000,
     tcp_idle_timeout_s: u32 = 300,
     udp_idle_timeout_s: u32 = 60,
@@ -304,7 +303,7 @@ const sample =
     \\    { "processes": ["dig"], "protocol": "udp", "action": "proxy", "proxy": 2 },
     \\    { "processes": ["firefox"], "action": "proxy" }
     \\  ],
-    \\  "relay": { "tcp_port": 30000 },
+    \\  "relay": { "tcp_port": 30000, "udp_port": 24011 },
     \\  "future_option": true
     \\}
 ;
@@ -322,7 +321,7 @@ test "parse and decide" {
     defer c.deinit();
 
     try testing.expectEqual(@as(u16, 30000), c.relay.tcp_port);
-    try testing.expectEqual(@as(u16, 24011), c.relay.udp_port);
+    // `udp_port` went away; configs that still have it load as before.
     try testing.expectEqual(@as(usize, 2), c.proxies[2].hops.len);
     try testing.expectEqualStrings("proxy.lan", c.proxies[2].hops[0].host);
     try testing.expect(c.usesNames());

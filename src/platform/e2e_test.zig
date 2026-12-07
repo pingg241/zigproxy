@@ -561,8 +561,8 @@ const Run = struct {
         const name = try std.fmt.bufPrint(&name_buf, "run-{d}.json", .{relay_port});
         var json_buf: [256]u8 = undefined;
         try dir.writeFile(io, .{ .sub_path = name, .data = try std.fmt.bufPrint(&json_buf,
-            \\{{"relay": {{"tcp_port": {d}, "udp_port": {d}}}, "rules": {s}}}
-        , .{ relay_port, relay_port + 100, rules }) });
+            \\{{"relay": {{"tcp_port": {d}}}, "rules": {s}}}
+        , .{ relay_port, rules }) });
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         return .{
             .child = try std.process.spawn(io, .{ .argv = &.{ try exe(io, &exe_buf), "run", name, "--scope", scope }, .cwd = .{ .dir = dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit }),
