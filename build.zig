@@ -100,6 +100,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "proto", .module = proto },
             .{ .name = "mock", .module = mock },
         } },
+        .{ .name = "udp", .root = "src/engine/udp_test.zig", .imports = &.{
+            .{ .name = "core", .module = core },
+            .{ .name = "proto", .module = proto },
+            .{ .name = "mock", .module = mock },
+        } },
         .{ .name = "ebpf", .root = "src/platform/linux/ebpf.zig", .imports = &.{}, .os = .linux },
         .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .linux },
         .{ .name = "nat", .root = "src/platform/windows/Nat.zig", .imports = &.{.{ .name = "core", .module = core }} },

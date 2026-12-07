@@ -88,10 +88,15 @@ fn load(gpa: Allocator, io: Io, path: []const u8) ?Config {
     };
     defer gpa.free(json);
     var diag: Config.Diagnostic = .{};
-    return Config.parse(gpa, json, &diag) catch |err| {
+    const config = Config.parse(gpa, json, &diag) catch |err| {
         log.err("{s}: {s}", .{ path, if (err == error.InvalidConfig) diag.message() else @errorName(err) });
         return null;
     };
+    for (0..config.rules.len) |i| if (config.fallsBackForUdp(i)) log.warn(
+        "{s}: rule {d} sends UDP to a proxy that cannot carry it (only a single SOCKS5 proxy can); that UDP is {s}",
+        .{ path, i + 1, if (config.udp_fallback == .block) "blocked" else "sent direct" },
+    );
+    return config;
 }
 
 fn run(gpa: Allocator, io: Io, path: []const u8, scope: ?[]const u8) !void {

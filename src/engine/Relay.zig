@@ -122,7 +122,7 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
         .host = if (hint) |h| h.name else null,
     };
     const decision = config.decide(flow);
-    const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict };
+    const desc: Description = .{ .origin = origin, .flow = flow, .verdict = decision.verdict, .fallback = decision.fallback };
 
     if (decision.verdict == .block) return log.info("{f}", .{desc});
 
@@ -145,20 +145,24 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     log.debug("{f}: closed, {d} bytes sent, {d} received", .{ desc, counters.sent.raw, counters.received.raw });
 }
 
-/// "curl[4242] -> www.example.com:443 (93.184.216.34) via socks"
-const Description = struct {
+/// "curl[4242] -> www.example.com:443 (93.184.216.34) via socks", with
+/// "udp" after the arrow for a UDP flow.
+pub const Description = struct {
     origin: Origin,
     flow: core.rule.Flow,
     verdict: core.Config.Verdict,
+    /// The verdict is the UDP fallback for a proxy that cannot carry UDP.
+    fallback: bool = false,
 
     pub fn format(d: Description, w: *Io.Writer) Io.Writer.Error!void {
         const name = d.flow.exeName();
-        try w.print("{s}[{d}] -> ", .{ if (name.len > 0) name else "?", d.origin.pid });
+        try w.print("{s}[{d}] -> {s}", .{ if (name.len > 0) name else "?", d.origin.pid, if (d.flow.transport == .udp) "udp " else "" });
         if (d.flow.host) |h| try w.print("{s}:{d} ({f})", .{ h, d.flow.port, pattern.fmtIp(d.flow.dst) }) else try w.print("{f}:{d}", .{ pattern.fmtIp(d.flow.dst), d.flow.port });
         switch (d.verdict) {
             .direct => try w.writeAll(" direct"),
             .block => try w.writeAll(" blocked"),
             .proxy => |p| try w.print(" via {s}", .{if (p.name.len > 0) p.name else "proxy"}),
         }
+        if (d.fallback) try w.writeAll(" (its proxy cannot carry UDP)");
     }
 };

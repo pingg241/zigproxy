@@ -14,6 +14,10 @@ pub const Upstream = struct {
     /// Bytes the destination sent before the handshake finished (a server
     /// that speaks first); they belong to the application.
     early: []const u8,
+
+    pub fn close(u: Upstream, io: Io) void {
+        u.stream.close(io);
+    }
 };
 
 pub const Error = error{ Blocked, InvalidProxyHost, ConcurrencyUnavailable } ||
@@ -23,28 +27,44 @@ pub const Error = error{ Blocked, InvalidProxyHost, ConcurrencyUnavailable } ||
     net.Stream.Writer.Error ||
     error{EndOfStream};
 
-/// `dial`, given up on after `timeout`. The whole attempt (resolving,
-/// connecting, every handshake) races one timer, and the loser is canceled:
-/// no socket operation needs a timeout of its own. When the race cannot be
-/// run, the dial is refused rather than attempted without a deadline.
+/// `dial`, given up on after `timeout`.
 pub fn dialWithin(io: Io, timeout: Io.Duration, verdict: Config.Verdict, flow: core.rule.Flow, buffer: []u8) Error!Upstream {
+    return within(io, timeout, Upstream, dial, .{ io, verdict, flow, buffer }, Upstream.close);
+}
+
+/// Runs `f(args)` against a timer. The whole attempt (resolving,
+/// connecting, every handshake) races one timer, and the loser is
+/// canceled: no socket operation needs a timeout of its own. A result that
+/// arrives as the race is torn down goes to `discard`. When the race cannot
+/// be run, nothing is attempted rather than attempted without a deadline.
+pub fn within(
+    io: Io,
+    timeout: Io.Duration,
+    comptime T: type,
+    comptime f: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(f)),
+    comptime discard: fn (T, Io) void,
+) (ErrorOf(f) || error{ Timeout, ConcurrencyUnavailable } || Io.Cancelable)!T {
     const Race = union(enum) {
-        dialed: Error!Upstream,
+        done: ErrorOf(f)!T,
         expired: Io.Cancelable!void,
     };
     var slots: [2]Race = undefined;
     var race: Io.Select(Race) = .init(io, &slots);
-    // A dial that succeeds while the race is torn down is closed, not leaked.
     defer while (race.cancel()) |late| switch (late) {
-        .dialed => |r| if (r) |u| u.stream.close(io) else |_| {},
+        .done => |r| if (r) |v| discard(v, io) else |_| {},
         .expired => {},
     };
     try race.concurrent(.expired, Io.sleep, .{ io, timeout, .awake });
-    try race.concurrent(.dialed, dial, .{ io, verdict, flow, buffer });
+    try race.concurrent(.done, f, args);
     return switch (try race.await()) {
-        .dialed => |r| r,
+        .done => |r| r,
         .expired => error.Timeout,
     };
+}
+
+fn ErrorOf(comptime f: anytype) type {
+    return @typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?).error_union.error_set;
 }
 
 /// `buffer` holds handshake replies, and afterwards any early bytes.

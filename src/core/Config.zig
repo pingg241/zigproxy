@@ -98,6 +98,17 @@ pub fn decide(c: *const Config, f: Flow) Decision {
     };
 }
 
+/// Whether rule `i` sends UDP to a proxy that cannot carry it, so that the
+/// UDP it matches gets `udp_fallback` instead.
+pub fn fallsBackForUdp(c: *const Config, i: usize) bool {
+    const r = c.rules[i];
+    if (!r.enabled or !r.protocol.covers(.udp)) return false;
+    return switch (r.action) {
+        .proxy => |p| !c.proxies[p].carriesUdp(),
+        else => false,
+    };
+}
+
 /// Whether any rule matches on host names, so DNS answers must be observed.
 pub fn usesNames(c: *const Config) bool {
     for (c.rules) |r| if (r.enabled and r.usesNames()) return true;
@@ -318,6 +329,20 @@ test "parse and decide" {
     // applies, and the rule still decided.
     try testing.expectEqual(Decision{ .verdict = .block, .rule = 3, .fallback = true }, c.decide(flow("/bin/dig", .udp, null)));
     try testing.expectEqual(Decision{ .verdict = .direct }, c.decide(flow("/bin/other", .tcp, null)));
+}
+
+test "rules whose UDP falls back are known up front" {
+    var diag: Diagnostic = .{};
+    var c = try parse(testing.allocator,
+        \\{"proxies": [{"id": 1, "type": "http", "host": "h", "port": 1},
+        \\             {"id": 2, "type": "socks5", "host": "h", "port": 1}],
+        \\ "rules": [{"action": "proxy", "proxy": 1},
+        \\           {"protocol": "tcp", "action": "proxy", "proxy": 1},
+        \\           {"action": "proxy", "proxy": 2},
+        \\           {"action": "direct"}]}
+    , &diag);
+    defer c.deinit();
+    for ([_]bool{ true, false, false, false }, 0..) |want, i| try testing.expectEqual(want, c.fallsBackForUdp(i));
 }
 
 test "udp_fallback applies only to UDP a proxy cannot carry" {

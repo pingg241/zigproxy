@@ -90,6 +90,49 @@ pub const Echo = struct {
     pub const Running = Server(Echo, handle);
 };
 
+/// Answers every datagram, to whoever sent it, with `banner` and the datagram.
+pub const UdpEcho = struct {
+    banner: []const u8 = "",
+    /// How many datagrams arrived.
+    received: std.atomic.Value(u32) = .init(0),
+
+    pub const Running = struct {
+        io: Io,
+        socket: net.Socket,
+        future: Io.Future(Io.Cancelable!void),
+
+        pub fn start(r: *Running, io: Io, e: *UdpEcho) !void {
+            const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+            r.* = .{ .io = io, .socket = try addr.bind(io, .{ .mode = .dgram }), .future = undefined };
+            r.future = try io.concurrent(loop, .{ r, e });
+        }
+
+        pub fn address(r: *const Running) net.IpAddress {
+            return r.socket.address;
+        }
+
+        pub fn stop(r: *Running) void {
+            r.future.cancel(r.io) catch {};
+            r.socket.close(r.io);
+        }
+
+        fn loop(r: *Running, e: *UdpEcho) Io.Cancelable!void {
+            var in: [2048]u8 = undefined;
+            var out: [4096]u8 = undefined;
+            while (true) {
+                const msg = r.socket.receive(r.io, &in) catch |err| switch (err) {
+                    error.Canceled => |c| return c,
+                    else => continue,
+                };
+                _ = e.received.fetchAdd(1, .monotonic);
+                @memcpy(out[0..e.banner.len], e.banner);
+                @memcpy(out[e.banner.len..][0..msg.data.len], msg.data);
+                r.socket.send(r.io, &msg.from, out[0 .. e.banner.len + msg.data.len]) catch {};
+            }
+        }
+    };
+};
+
 // ---------------------------------------------------------------- proxies ---
 
 pub const Proxy = struct {
@@ -131,9 +174,12 @@ pub const Proxy = struct {
         const r = &reader.interface;
         const w = &writer.interface;
         const target = switch (p.kind) {
-            .socks5 => p.socks5Handshake(io, r, w),
-            .http => p.httpHandshake(io, r, w),
-        } catch return;
+            .socks5 => switch (p.socks5Handshake(io, r, w) catch return) {
+                .connect => |a| a,
+                .associate => return p.associate(io, r, w),
+            },
+            .http => p.httpHandshake(io, r, w) catch return,
+        };
         const remote = target.connect(io, .{ .mode = .stream }) catch return;
         defer remote.close(io);
         _ = p.tunnels.fetchAdd(1, .monotonic);
@@ -152,7 +198,9 @@ pub const Proxy = struct {
 
     /// Strict about turn-taking, like a minimal server that reads one phase
     /// at a time: a client that sends ahead of an answer is dropped.
-    fn socks5Handshake(p: *Proxy, io: Io, r: *Io.Reader, w: *Io.Writer) HandshakeError!net.IpAddress {
+    const Request = union(enum) { connect: net.IpAddress, associate };
+
+    fn socks5Handshake(p: *Proxy, io: Io, r: *Io.Reader, w: *Io.Writer) HandshakeError!Request {
         const head = try r.takeArray(2);
         if (head[0] != 5) return error.Refused;
         const methods = try r.take(head[1]);
@@ -177,6 +225,11 @@ pub const Proxy = struct {
             if (!ok) return error.Refused;
         }
         const req = try r.takeArray(4);
+        if (req[1] == 3) {
+            _ = try r.take(if (req[3] == 4) 18 else 6); // the client's own address: unused
+            try expectTurn(r);
+            return .associate;
+        }
         if (req[1] != 1) return error.Refused;
         var dest: net.IpAddress = undefined;
         switch (req[3]) {
@@ -200,7 +253,54 @@ pub const Proxy = struct {
             },
             else => return error.Refused,
         }
-        return p.upstream orelse dest;
+        return .{ .connect = p.upstream orelse dest };
+    }
+
+    /// A UDP association on loopback, open until the client closes the
+    /// control connection. Datagrams go where their header says (or to
+    /// `upstream`), and replies come back with their sender in the header.
+    fn associate(p: *Proxy, io: Io, r: *Io.Reader, w: *Io.Writer) void {
+        const any: net.IpAddress = .{ .ip4 = .loopback(0) };
+        const socket = any.bind(io, .{ .mode = .dgram }) catch return;
+        defer socket.close(io);
+        const port = socket.address.getPort();
+        w.writeAll(&.{ 5, 0, 0, 1, 127, 0, 0, 1, @intCast(port >> 8), @truncate(port) }) catch return;
+        w.flush() catch return;
+        _ = p.tunnels.fetchAdd(1, .monotonic);
+        var relay = io.concurrent(relayDatagrams, .{ p, io, socket }) catch return;
+        defer relay.cancel(io) catch {};
+        _ = r.discardRemaining() catch {};
+    }
+
+    fn relayDatagrams(p: *Proxy, io: Io, socket: net.Socket) Io.Cancelable!void {
+        var client: ?net.IpAddress = null;
+        var in: [2048]u8 = undefined;
+        var out: [2048 + 22]u8 = undefined;
+        while (true) {
+            const msg = socket.receive(io, &in) catch |err| switch (err) {
+                error.Canceled => |c| return c,
+                else => continue,
+            };
+            if (client == null) client = msg.from;
+            if (msg.from.eql(&client.?)) {
+                const d = msg.data;
+                if (d.len < 10 or d[2] != 0) continue;
+                const target: net.IpAddress = switch (d[3]) {
+                    1 => .{ .ip4 = .{ .bytes = d[4..8].*, .port = std.mem.readInt(u16, d[8..10], .big) } },
+                    4 => if (d.len < 22) continue else .{ .ip6 = .{ .bytes = d[4..20].*, .port = std.mem.readInt(u16, d[20..22], .big) } },
+                    else => continue,
+                };
+                p.record(io, "{f}", .{target});
+                const payload = d[if (d[3] == 1) 10 else 22..];
+                socket.send(io, &(p.upstream orelse target), payload) catch {};
+            } else {
+                const from = msg.from.ip4; // tests use IPv4 only
+                const port = from.port;
+                out[0..10].* = .{ 0, 0, 0, 1, from.bytes[0], from.bytes[1], from.bytes[2], from.bytes[3], @intCast(port >> 8), @truncate(port) };
+                @memcpy(out[10..][0..msg.data.len], msg.data);
+                socket.send(io, &client.?, out[0 .. 10 + msg.data.len]) catch {};
+            }
+        }
     }
 
     fn expectTurn(r: *Io.Reader) error{Refused}!void {

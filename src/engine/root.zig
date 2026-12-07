@@ -3,6 +3,7 @@
 
 pub const Engine = @import("Engine.zig");
 pub const Relay = @import("Relay.zig");
+pub const UdpRelay = @import("UdpRelay.zig");
 pub const dial = @import("dial.zig");
 pub const stream = @import("stream.zig");
 
