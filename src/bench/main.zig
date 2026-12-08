@@ -197,7 +197,17 @@ const Cell = struct {
 const Memory = struct { idle_rss: u64 = 0, peak_rss: u64 = 0 };
 
 pub fn main(init: std.process.Init) !u8 {
-    const io = init.io;
+    // As zigproxy does on Windows (see src/app/main.zig): the mock servers
+    // take a thread or two per connection, and the default 16 MiB committed
+    // for each would meet the system's commit limit in the held connections
+    // test, for this process and then for zigproxy.
+    var threaded: Io.Threaded = if (builtin.os.tag == .windows) .init(init.gpa, .{
+        .stack_size = 256 * 1024,
+        .argv0 = .init(init.minimal.args),
+        .environ = init.minimal.environ,
+    }) else undefined;
+    defer if (builtin.os.tag == .windows) threaded.deinit();
+    const io = if (builtin.os.tag == .windows) threaded.io() else init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var quick = false;
     var reps: usize = 3;
@@ -868,7 +878,8 @@ const Running = struct {
         while (true) {
             // (Its lines are short: a longer one ends the reading too.)
             const line = reader.interface.takeDelimiterInclusive('\n') catch return;
-            if (std.mem.startsWith(u8, line, "warning") or std.mem.startsWith(u8, line, "error"))
+            // All but the line per connection and debugging: a crash too.
+            if (!std.mem.startsWith(u8, line, "info") and !std.mem.startsWith(u8, line, "debug"))
                 std.debug.print("  zigproxy: {s}", .{line});
         }
     }
