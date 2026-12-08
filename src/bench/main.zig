@@ -31,6 +31,10 @@ const client = @import("client.zig");
 
 const config_name = "zigproxy-bench.json";
 const relay_port = 24510;
+/// zigproxy's control interface, for its timing (see src/engine/timing.zig).
+const control_port = 24511;
+const control_token = "0123456789abcdef0123456789abcdef";
+const token_name = "zigproxy-bench.token";
 const client_name = "zigproxy-bench-client";
 
 const Scenario = struct {
@@ -99,6 +103,57 @@ const Sample = struct {
     rss_held: u64 = 0,
     threads_before: u64 = 0,
     threads_held: u64 = 0,
+    /// What zigproxy's own timing says about this run.
+    timing: ?Timing = null,
+};
+
+/// The stages zigproxy times, in the order it reports them.
+const timing_stages = [_]struct { name: []const u8, label: []const u8 }{
+    .{ .name = "relay_start", .label = "Accepted until its task starts" },
+    .{ .name = "relay_lookup", .label = "Finding where it was going" },
+    .{ .name = "relay_dial", .label = "Connecting onward, with the timer" },
+    .{ .name = "dial_connect", .label = "Connecting onward alone" },
+    .{ .name = "divert_lock", .label = "Waiting for the packet loop's lock (Windows)" },
+    .{ .name = "divert_syn", .label = "Handling a packet that opens a connection (Windows)" },
+    .{ .name = "divert_other", .label = "Handling any other TCP packet (Windows)" },
+    .{ .name = "owner_table", .label = "Reading the TCP table (Windows)" },
+    .{ .name = "owner_exe", .label = "Reading the program's path (Windows)" },
+};
+
+/// Must match src/engine/timing.zig: bucket 0 is under 1 µs, bucket k
+/// under 2^k µs.
+const timing_buckets = 25;
+
+const StageStat = struct {
+    count: u64 = 0,
+    sum_ns: u64 = 0,
+    max_ns: u64 = 0,
+    histogram: [timing_buckets]u64 = @splat(0),
+
+    fn add(a: *StageStat, b: StageStat) void {
+        a.count += b.count;
+        a.sum_ns += b.sum_ns;
+        a.max_ns = @max(a.max_ns, b.max_ns);
+        for (&a.histogram, b.histogram) |*x, y| x.* += y;
+    }
+
+    /// The upper bound, in µs, of the bucket holding the `pct`th percentile.
+    fn quantileUs(a: *const StageStat, pct: u64) u64 {
+        if (a.count == 0) return 0;
+        const want = (a.count * pct + 99) / 100;
+        var seen: u64 = 0;
+        for (a.histogram, 0..) |n, k| {
+            seen += n;
+            if (seen >= want) return @as(u64, 1) << @intCast(k);
+        }
+        return @as(u64, 1) << timing_buckets;
+    }
+};
+
+const Timing = struct {
+    peak: u64 = 0,
+    dropped: u64 = 0,
+    stages: [timing_stages.len]StageStat = @splat(.{}),
 };
 
 const max_reps = 9;
@@ -293,6 +348,7 @@ fn measure(io: Io, running: ?*Running, scope: *const Scope, sc: Scenario, step: 
     };
 
     const before: Usage = if (running) |r| r.usage(io) else .{};
+    if (running) |r| r.resetTiming(io);
     sink.reset();
     var s: Sample = .{ .count = count, .rss_before = before.rss, .threads_before = before.threads };
     const hold = std.mem.eql(u8, step.workload, "hold");
@@ -317,7 +373,10 @@ fn measure(io: Io, running: ?*Running, scope: *const Scope, sc: Scenario, step: 
         else => return error.ClientFailed,
     }
     try parse(&s, line[0..len]);
-    if (running) |r| s.cpu_ns = r.usage(io).cpu_ns -| before.cpu_ns;
+    if (running) |r| {
+        s.cpu_ns = r.usage(io).cpu_ns -| before.cpu_ns;
+        s.timing = r.readTiming(io);
+    }
     if (step.target == .udp_sink) {
         // Let the last datagrams land.
         try io.sleep(.fromMilliseconds(300), .awake);
@@ -325,6 +384,27 @@ fn measure(io: Io, running: ?*Running, scope: *const Scope, sc: Scenario, step: 
         s.delivered_bytes = sink.bytes.load(.monotonic);
     }
     return s;
+}
+
+const control_port_text = std.fmt.comptimePrint("{d}", .{control_port});
+
+fn parseTiming(body: []const u8) !Timing {
+    var mem: [64 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&mem);
+    const Json = struct {
+        peak: u64,
+        dropped: u64,
+        stages: []const struct { name: []const u8, count: u64, sum_ns: u64, max_ns: u64, histogram: []const u64 },
+    };
+    const parsed = try std.json.parseFromSlice(Json, fba.allocator(), body, .{ .ignore_unknown_fields = true });
+    var t: Timing = .{ .peak = parsed.value.peak, .dropped = parsed.value.dropped };
+    for (parsed.value.stages) |stage| for (timing_stages, 0..) |known, i| {
+        if (!std.mem.eql(u8, stage.name, known.name)) continue;
+        var st: StageStat = .{ .count = stage.count, .sum_ns = stage.sum_ns, .max_ns = stage.max_ns };
+        for (stage.histogram[0..@min(stage.histogram.len, timing_buckets)], 0..) |n, k| st.histogram[k] = n;
+        t.stages[i] = st;
+    };
+    return t;
 }
 
 fn parse(s: *Sample, line: []const u8) !void {
@@ -450,10 +530,67 @@ fn report(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell, memory: *
     for ([_]usize{ 2, 3 }) |si| try w.print(" {d:.1} |", .{@as(f64, @floatFromInt(memory[si].idle_rss)) / MiB});
     try w.writeAll("\n| Peak memory over the run (MiB) |");
     for ([_]usize{ 2, 3 }) |si| try w.print(" {d:.1} |", .{@as(f64, @floatFromInt(memory[si].peak_rss)) / MiB});
+    try timingReport(w, cells);
     try w.writeAll("\n\n<details><summary>Every run, in order</summary>\n\n");
     try w.writeAll("| | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |\n|---|---|---|---|---|\n");
     for (traffic) |m| try runs(w, cells, m);
     try w.writeAll("\n</details>\n");
+}
+
+/// Where zigproxy's time goes in the connections test, from its own timing,
+/// all runs added together.
+fn timingReport(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell) !void {
+    const connect_step = 3;
+    const hold_step = 7;
+    var total: [2][timing_stages.len]StageStat = @splat(@splat(.{}));
+    var connections: [2]u64 = @splat(0);
+    var any = false;
+    for ([_]usize{ 2, 3 }, 0..) |si, col| {
+        const cell = &cells[si][connect_step];
+        for (cell.runs[0..cell.len]) |r| if (r) |s| if (s.timing) |t| {
+            any = true;
+            connections[col] += s.count;
+            for (&total[col], t.stages) |*a, b| a.add(b);
+        };
+    }
+    if (!any) return;
+    try w.writeAll("\n\nWhere zigproxy's time goes in the connections test, from its own timing " ++
+        "(all runs together; p50 and p99 are the upper bounds of power-of-two buckets):\n\n");
+    try w.writeAll("| Stage | direct: per connection | mean (µs) | p50 ≤ (µs) | p99 ≤ (µs) | max (µs) " ++
+        "| SOCKS5: per connection | mean (µs) | p50 ≤ (µs) | p99 ≤ (µs) | max (µs) |\n" ++
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    for (timing_stages, 0..) |stage, i| {
+        if (total[0][i].count == 0 and total[1][i].count == 0) continue;
+        try w.print("| {s} |", .{stage.label});
+        for (0..2) |col| {
+            const st = &total[col][i];
+            if (st.count == 0) {
+                try w.writeAll(" — | — | — | — | — |");
+                continue;
+            }
+            const per: f64 = if (connections[col] == 0) 0 else @as(f64, @floatFromInt(st.count)) / @as(f64, @floatFromInt(connections[col]));
+            const mean = @as(f64, @floatFromInt(st.sum_ns)) / @as(f64, @floatFromInt(st.count)) / std.time.ns_per_us;
+            try w.print(" {d:.2} | {d:.1} | {d} | {d} | {d} |", .{ per, mean, st.quantileUs(50), st.quantileUs(99), st.max_ns / std.time.ns_per_us });
+        }
+        try w.writeAll("\n");
+    }
+    try w.writeAll("\nIn the held connections test, zigproxy's relay had at most");
+    for ([_]usize{ 2, 3 }, 0..) |si, col| {
+        const cell = &cells[si][hold_step];
+        var peak: u64 = 0;
+        var dropped: u64 = 0;
+        var seen = false;
+        for (cell.runs[0..cell.len]) |r| if (r) |s| if (s.timing) |t| {
+            seen = true;
+            peak = @max(peak, t.peak);
+            dropped += t.dropped;
+        };
+        try w.writeAll(if (col == 0) " " else "; ");
+        if (seen) {
+            try w.print("{d} connections open and dropped {d} for being too busy ({s})", .{ peak, dropped, scenarios[si].name });
+        } else try w.print("no reading ({s})", .{scenarios[si].name});
+    }
+    try w.writeAll(".\n");
 }
 
 fn runs(w: *Io.Writer, cells: *const [scenarios.len][steps.len]Cell, m: Metric) !void {
@@ -675,8 +812,9 @@ const Running = struct {
 
     fn start(io: Io, scope: *const Scope, json: []const u8, probe: net.IpAddress) !Running {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = config_name, .data = json });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = token_name, .data = control_token });
         var child = try std.process.spawn(io, .{
-            .argv = &.{ options.program, "run", config_name, "--scope", scope.option() },
+            .argv = &.{ options.program, "run", config_name, "--scope", scope.option(), "--control", control_port_text, "--control-token", token_name },
             .stdin = .ignore,
             .stdout = .ignore,
             // A line per connection: read, so the program never waits on
@@ -722,6 +860,49 @@ const Running = struct {
         } else r.child.kill(io);
         r.draining.await(io);
         Io.Dir.cwd().deleteFile(io, config_name) catch {};
+        Io.Dir.cwd().deleteFile(io, token_name) catch {};
+    }
+
+    fn resetTiming(_: *const Running, io: Io) void {
+        var buf: [1024]u8 = undefined;
+        _ = call(io, "POST", "/api/timing/reset", &buf) catch |err|
+            std.debug.print("  resetting zigproxy's timing: {t}\n", .{err});
+    }
+
+    fn readTiming(_: *const Running, io: Io) ?Timing {
+        var buf: [16 * 1024]u8 = undefined;
+        const body = call(io, "GET", "/api/timing", &buf) catch |err| {
+            std.debug.print("  reading zigproxy's timing: {t}\n", .{err});
+            return null;
+        };
+        return parseTiming(body) catch |err| {
+            std.debug.print("  reading zigproxy's timing: {t}\n", .{err});
+            return null;
+        };
+    }
+
+    /// One request to zigproxy's control interface; the body of a 200.
+    fn call(io: Io, method: []const u8, path: []const u8, buf: []u8) ![]const u8 {
+        const addr: net.IpAddress = .{ .ip4 = .loopback(control_port) };
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        var w = conn.writer(io, &.{});
+        var head_buf: [256]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buf, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: 0\r\n\r\n", .{ method, path, control_port, control_token });
+        try w.interface.writeAll(head);
+        try w.interface.flush();
+        var read_buf: [1024]u8 = undefined;
+        var r = conn.reader(io, &read_buf);
+        var len: usize = 0;
+        while (len < buf.len) {
+            const n = try r.interface.readSliceShort(buf[len..]);
+            if (n == 0) break;
+            len += n;
+        }
+        const text = buf[0..len];
+        if (!std.mem.startsWith(u8, text, "HTTP/1.1 200")) return error.BadControlReply;
+        const end = std.mem.indexOf(u8, text, "\r\n\r\n") orelse return error.BadControlReply;
+        return text[end + 4 ..];
     }
 
     fn usage(r: *const Running, io: Io) Usage {

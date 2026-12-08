@@ -21,6 +21,7 @@ const udp = @import("udp.zig");
 const Options = @import("../root.zig").Options;
 
 const log = std.log.scoped(.windows);
+const timing = engine.timing;
 
 /// Reflected connections reach the relay at the address the application
 /// used; the packet filter keeps everyone else out.
@@ -51,6 +52,8 @@ self_pid: u32,
 buffers: *[3][WinDivert.mtu_max]u8,
 /// Set when packets can no longer be moved.
 failed: Io.Event = .unset,
+/// The packet loop's, for timing what `owner` does.
+io: Io = undefined,
 
 pub const InitError = WinDivert.LoadError || WinDivert.OpenError || std.mem.Allocator.Error;
 pub const RunError = error{InterceptionFailed} || Io.Cancelable;
@@ -137,6 +140,7 @@ fn shielded(io: Io, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"
 }
 
 fn divertLoop(it: *Interceptor, io: Io, datagrams: *UdpRelay) void {
+    it.io = io;
     var reset: [60]u8 = undefined;
     while (true) {
         var addr: WinDivert.Address = undefined;
@@ -158,8 +162,13 @@ fn divertLoop(it: *Interceptor, io: Io, datagrams: *UdpRelay) void {
             continue;
         }
         const verdict = verdict: {
+            const waiting = timing.now(io);
             it.mutex.lockUncancelable(io);
             defer it.mutex.unlock(io);
+            const deciding = timing.now(io);
+            timing.record(.divert_lock, deciding -| waiting);
+            const flags = p.tcpFlags();
+            defer timing.since(io, if (flags.syn and !flags.ack) .divert_syn else .divert_other, deciding);
             break :verdict it.reflector.divert(now, p, seen, it.loopback.load(.monotonic), it);
         };
         switch (verdict) {
@@ -260,9 +269,14 @@ fn send(it: *Interceptor, bytes: []const u8, addr: *const WinDivert.Address) voi
 
 /// For `Reflector`: who opened a new connection.
 pub fn owner(it: *Interceptor, key: Nat.Key) Reflector.Owner {
-    const pid = it.table.pid(key.app, key.dst) orelse return .unknown;
+    const reading = timing.now(it.io);
+    const found = it.table.pid(key.app, key.dst);
+    timing.since(it.io, .owner_table, reading);
+    const pid = found orelse return .unknown;
     var buf: [1024]u8 = undefined;
+    const naming = timing.now(it.io);
     const exe = if (it.scope != null) owners.exePath(pid, &buf) else "";
+    timing.since(it.io, .owner_exe, naming);
     const judged = Reflector.judge(pid, it.self_pid, it.scope, exe);
     if (judged == .excluded and judged.excluded == .unnamed)
         log.info("process {d} not intercepted: its executable cannot be read", .{pid});
