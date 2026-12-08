@@ -30,6 +30,12 @@ pub const Stage = enum {
     owner_table,
     /// Reading that process's executable path (Windows).
     owner_exe,
+    /// Finding who opened a connection among those whose `connect()` the
+    /// socket layer reported (Windows).
+    owner_event,
+    /// The same, when the report came only after the SYN: the wait
+    /// included (Windows).
+    owner_wait,
 };
 
 /// Bucket 0 holds times under 1 µs, bucket k times from 2^(k-1) µs up to

@@ -118,6 +118,8 @@ const timing_stages = [_]struct { name: []const u8, label: []const u8 }{
     .{ .name = "divert_other", .label = "Handling any other TCP packet (Windows)" },
     .{ .name = "owner_table", .label = "Reading the TCP table (Windows)" },
     .{ .name = "owner_exe", .label = "Reading the program's path (Windows)" },
+    .{ .name = "owner_event", .label = "Finding the owner from connect() reports (Windows)" },
+    .{ .name = "owner_wait", .label = "Waiting for a late connect() report (Windows)" },
 };
 
 /// Must match src/engine/timing.zig: bucket 0 is under 1 µs, bucket k
