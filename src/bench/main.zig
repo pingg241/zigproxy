@@ -206,6 +206,7 @@ pub fn main(init: std.process.Init) !u8 {
         .argv0 = .init(init.minimal.args),
         .environ = init.minimal.environ,
     }) else undefined;
+    _ = &threaded;
     defer if (builtin.os.tag == .windows) threaded.deinit();
     const io = if (builtin.os.tag == .windows) threaded.io() else init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
