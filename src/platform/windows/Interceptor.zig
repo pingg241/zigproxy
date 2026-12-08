@@ -69,6 +69,15 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     errdefer gpa.destroy(buffers);
     var nat: Nat = try .init(gpa, .{});
     errdefer nat.deinit(gpa);
+    var table: owners.Table = .{ .gpa = gpa };
+    errdefer table.deinit();
+    {
+        // A relay of an earlier run may have left its sockets in TIME_WAIT.
+        var used: Nat.Ports = .initEmpty();
+        table.peersOf(options.relay_port, &used);
+        nat.holdFirst(Io.Clock.awake.now(io).toSeconds(), &used);
+        if (used.count() > 0) log.info("holding {d} relay-side ports an earlier run may still be using", .{used.count()});
+    }
 
     // Before the filter: until `run` moves packets, everything it takes waits.
     firewall.sweep(gpa, io);
@@ -94,7 +103,7 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
         .sockets = sockets,
         .connects = connects,
         .reflector = .{ .nat = nat, .relay_port = options.relay_port, .relay_v6 = options.relay_v6 },
-        .table = .{ .gpa = gpa },
+        .table = table,
         .loopback = .init(options.loopback),
         .scope = options.scope,
         .self_pid = std.os.windows.GetCurrentProcessId(),
