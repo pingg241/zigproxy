@@ -43,7 +43,7 @@ const Counter = struct {
     histogram: [buckets]std.atomic.Value(u64) = @splat(.init(0)),
 };
 
-const stage_count = @typeInfo(Stage).@"enum".fields.len;
+const stage_count = std.enums.values(Stage).len;
 var counters: [stage_count]Counter = @splat(.{});
 
 /// Connections the relay is serving now, and the most at once.
@@ -107,7 +107,7 @@ pub fn writeJson(w: *Io.Writer) Io.Writer.Error!void {
     for (&counters, 0..) |*c, i| {
         if (i > 0) try w.writeByte(',');
         try w.print("{{\"name\":\"{t}\",\"count\":{d},\"sum_ns\":{d},\"max_ns\":{d},\"histogram\":[", .{
-            @as(Stage, @enumFromInt(i)),
+            @as(Stage, @fromBackingInt(@intCast(i))),
             c.count.load(.monotonic),
             c.sum_ns.load(.monotonic),
             c.max_ns.load(.monotonic),
