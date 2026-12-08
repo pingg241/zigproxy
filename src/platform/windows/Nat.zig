@@ -288,7 +288,7 @@ test "ports are reused as late as possible" {
 test "ports an earlier run left in use are held first" {
     var nat: Nat = try .init(testing.allocator, .{ .first_port = 100, .count = 3, .hold_s = 120 });
     defer nat.deinit(testing.allocator);
-    var used: Ports = .initEmpty();
+    var used: Ports = .empty;
     used.set(100);
     used.set(5000); // not one of ours
     nat.holdFirst(0, &used);

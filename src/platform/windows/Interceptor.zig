@@ -73,7 +73,7 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     errdefer table.deinit();
     {
         // A relay of an earlier run may have left its sockets in TIME_WAIT.
-        var used: Nat.Ports = .initEmpty();
+        var used: Nat.Ports = .empty;
         table.peersOf(options.relay_port, &used);
         nat.holdFirst(Io.Clock.awake.now(io).toSeconds(), &used);
         if (used.count() > 0) log.info("holding {d} relay-side ports an earlier run may still be using", .{used.count()});
