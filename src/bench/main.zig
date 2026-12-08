@@ -152,9 +152,17 @@ const StageStat = struct {
     }
 };
 
+const Events = struct {
+    syn_again: u64 = 0,
+    relay_untracked: u64 = 0,
+    rst_app: u64 = 0,
+    rst_relay: u64 = 0,
+};
+
 const Timing = struct {
     peak: u64 = 0,
     dropped: u64 = 0,
+    events: Events = .{},
     stages: [timing_stages.len]StageStat = @splat(.{}),
 };
 
@@ -370,9 +378,18 @@ fn measure(io: Io, running: ?*Running, scope: *const Scope, sc: Scenario, step: 
     }
     var line: [512]u8 = undefined;
     const len = try reader.interface.readSliceShort(&line);
-    switch (try child.wait(io)) {
-        .exited => |code| if (code != 0) return error.ClientFailed,
-        else => return error.ClientFailed,
+    const ok = switch (try child.wait(io)) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        // What zigproxy saw meanwhile, to set beside the client's account.
+        if (running) |r| if (r.readTiming(io)) |t| {
+            const e = t.events;
+            std.debug.print("  zigproxy saw: {d} SYNs again on open connections, {d} relay packets for no connection, " ++
+                "{d} resets from applications, {d} from the relay; at most {d} relay connections open, {d} dropped\n", .{ e.syn_again, e.relay_untracked, e.rst_app, e.rst_relay, t.peak, t.dropped });
+        };
+        return error.ClientFailed;
     }
     try parse(&s, line[0..len]);
     if (running) |r| {
@@ -397,9 +414,10 @@ fn parseTiming(body: []const u8) !Timing {
         peak: u64,
         dropped: u64,
         stages: []const struct { name: []const u8, count: u64, sum_ns: u64, max_ns: u64, histogram: []const u64 },
+        events: Events = .{},
     };
     const parsed = try std.json.parseFromSlice(Json, fba.allocator(), body, .{ .ignore_unknown_fields = true });
-    var t: Timing = .{ .peak = parsed.value.peak, .dropped = parsed.value.dropped };
+    var t: Timing = .{ .peak = parsed.value.peak, .dropped = parsed.value.dropped, .events = parsed.value.events };
     for (parsed.value.stages) |stage| for (timing_stages, 0..) |known, i| {
         if (!std.mem.eql(u8, stage.name, known.name)) continue;
         var st: StageStat = .{ .count = stage.count, .sum_ns = stage.sum_ns, .max_ns = stage.max_ns };

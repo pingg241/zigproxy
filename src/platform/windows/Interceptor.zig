@@ -299,6 +299,16 @@ pub fn owner(it: *Interceptor, key: Nat.Key) Reflector.Owner {
     return judged;
 }
 
+/// For `Reflector`: counts what it noticed.
+pub fn note(_: *Interceptor, n: Reflector.Note) void {
+    timing.count(switch (n) {
+        .syn_again => .syn_again,
+        .relay_untracked => .relay_untracked,
+        .rst_app => .rst_app,
+        .rst_relay => .rst_relay,
+    });
+}
+
 /// How long a SYN waits for its `connect()` to be reported before the TCP
 /// table is read instead. The two come by different handles, so the SYN
 /// can arrive first; reading the table takes far longer than this.
