@@ -127,12 +127,22 @@ jobs:
           ci/package.sh release-dist
           (cd release-dist && sha256sum -c --strict SHA256SUMS)
           test "$(wc -l < release-dist/SHA256SUMS)" -eq 6
+          check_version() {
+            local version
+            # Zig's existing version command writes its text to stderr.
+            version=$("$1" version 2>&1)
+            if [[ "$version" != "zigproxy ${TAG#v}" ]]; then
+              printf '::error::Unexpected version from %s: %s\n' "$1" "$version"
+              return 1
+            fi
+            printf '%s\n' "$version"
+          }
           name="zigproxy-${TAG#v}"
           tar -xzf "release-dist/$name-x86_64-linux.tar.gz" -C "$RUNNER_TEMP"
-          test "$("$RUNNER_TEMP/$name-x86_64-linux/zigproxy" version)" = "zigproxy ${TAG#v}"
+          check_version "$RUNNER_TEMP/$name-x86_64-linux/zigproxy"
           tar -xzf "release-dist/$name-x86_64-linux-desktop.tar.gz" -C "$RUNNER_TEMP"
           test -s "$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy.desktop"
-          test "$("$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy" version)" = "zigproxy ${TAG#v}"
+          check_version "$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy"
           if [[ "$PUBLISH" == true ]]; then
             cp ".github/release-notes/$TAG.md" release-dist/release-notes.md
           fi
