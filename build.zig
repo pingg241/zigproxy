@@ -89,7 +89,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = target.result.os.tag == .linux,
     });
     if (target.result.os.tag == .linux) {
-        for ([_][]const u8{ "X11", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "glib-2.0" }) |lib|
+        for ([_][]const u8{ "X11", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "glib-2.0", "fontconfig" }) |lib|
             desktop_module.linkSystemLibrary(lib, .{});
     }
     const desktop = b.addExecutable(.{ .name = "zigproxy-app", .root_module = desktop_module });
@@ -166,6 +166,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "app", .root = "src/app/main.zig", .imports = app_imports },
         .{ .name = "control", .root = "src/app/control.zig", .imports = app_imports },
         .{ .name = "desktop-ui", .root = "src/desktop/ui.zig", .imports = &.{} },
+        .{ .name = "desktop-fonts", .root = "src/desktop/fonts.zig", .imports = &.{} },
         .{ .name = "desktop-config", .root = "src/desktop/Doc.zig", .imports = desktop_imports },
         .{ .name = "desktop-client", .root = "src/desktop/Client.zig", .imports = &.{} },
         .{ .name = "desktop-flow", .root = "src/desktop/flow_test.zig", .imports = &.{
