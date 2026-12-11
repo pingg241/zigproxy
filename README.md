@@ -49,6 +49,11 @@ invalid file leaves the running configuration in place.
 
 ### Desktop app (Windows)
 
+Download the `x86_64-windows.zip` release for Windows x64. Extract it,
+then place the x64 `WinDivert.dll` and `WinDivert64.sys` from the linked
+upstream WinDivert release beside the two executables before starting the
+proxy core. The desktop window can open and edit settings without the driver.
+
 `zigproxy-app.exe`, next to `zigproxy.exe` and WinDivert, is a window for
 the same work without a terminal or JSON: choose programs (or click "加规则"
 on a live connection), write rules, add proxies, then start and stop. It
@@ -66,6 +71,13 @@ it.
 | `%LOCALAPPDATA%\zigproxy\zigproxy.log` | zigproxy's log from the last start the app made |
 
 ### Desktop app (Linux)
+
+Download `x86_64-linux-desktop.tar.gz` for x64 glibc Linux. The CI release
+runs on Ubuntu 24.04 with X11 or XWayland, cairo and pango. On Ubuntu,
+the runtime libraries are `libx11-6 libcairo2 libpango-1.0-0
+libpangocairo-1.0-0`. Run `./zigproxy-app` from the extracted bundle,
+keeping the core beside it. The other Linux archives remain portable
+CLI-only builds. There is no macOS desktop app in this release.
 
 `zigproxy-app`, next to `zigproxy`, is the same window on Linux: an X11
 window (XWayland on Wayland desktops) drawn with cairo and pango. Each start
@@ -206,18 +218,20 @@ it skips without, unless built with `-De2e-required`.
 ## Releases
 
 For each new version, update `build.zig.zon` and add
-`.github/release-notes/vX.Y.Z.md`, then merge to `main`. In **Actions →
+`.github/release-notes/vX.Y.Z.md`, then merge to `main`. Successful push CI on the exact new-version commit
+starts release packaging automatically. For a manual build or retry, in **Actions →
 Release → Run workflow**, select `main` and enter the matching `vX.Y.Z`.
-Leave **Publish** off to build five packages and `SHA256SUMS` without
+Leave **Publish** off to build six packages and `SHA256SUMS` without
 changing tags or releases. Turn it on only to ship a new version. Publishing
 requires successful main CI for the exact commit checked out by this run
 and refuses to reuse an existing tag. If no CI run started after the merge,
 run **CI** on `main` manually before publishing. The Windows package does not
 bundle WinDivert.
 
-To build locally, run `ci/package.sh dist` with Zig 0.17.1. The output
-directory must be empty. Verify the archives with
-`(cd dist && sha256sum -c SHA256SUMS)`.
+To build locally on x64 Linux, install the desktop development libraries
+listed above and run `ci/package.sh release-dist` with Zig 0.17.1. The
+output directory must be empty. Verify the archives with
+`(cd release-dist && sha256sum -c --strict SHA256SUMS)`.
 
 ## License
 

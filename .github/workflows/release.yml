@@ -11,41 +11,59 @@ on:
         description: Publish the tag and GitHub Release (off = build artifacts only)
         type: boolean
         default: false
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   pull_request:
     paths:
       - '.github/workflows/release.yml'
       - 'ci/package.sh'
+      - 'ci/*desktop-smoke*'
+      - 'build.zig.zon'
 
 permissions: {}
 
 env:
   ZIG_VERSION: 0.17.1
+  SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
+  group: release-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
   package:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       actions: read
       contents: read
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
+      build: ${{ steps.validate.outputs.build }}
+      publish: ${{ steps.validate.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 2
 
       - name: Validate version and release prerequisites
         id: validate
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ inputs.version }}
-          PUBLISH: ${{ inputs.publish }}
+          REQUEST_PUBLISH: ${{ inputs.publish }}
         run: |
           tag=v$(sed -nE 's/^ *\.version = "([^"]+)",$/\1/p' build.zig.zon)
           if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -54,47 +72,150 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED_VERSION" != "$tag" ]]; then
             echo "::error::Requested tag must match build.zig.zon ($tag)"; exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PUBLISH" == true ]]; then
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            previous=$(git show HEAD^:build.zig.zon | sed -nE 's/^ *\.version = "([^"]+)",$/\1/p')
+            if [[ "v$previous" == "$tag" ]]; then
+              echo "Version did not change; no release requested."
+              exit 0
+            fi
+            publish=true
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUEST_PUBLISH" == true ]]; then
+            publish=true
+          fi
+          if [[ "$publish" == true ]]; then
             test -s ".github/release-notes/$tag.md" || { echo "::error::Missing release notes for $tag"; exit 1; }
-            refs=$(git ls-remote --refs "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag")
+            ref="https://github.com/$GITHUB_REPOSITORY.git"
+            main=$(git ls-remote --exit-code --refs "$ref" refs/heads/main | cut -f1)
+            if [[ "$main" != "$SOURCE_SHA" ]]; then
+              echo "::error::Release candidate is no longer the tip of main"; exit 1
+            fi
+            refs=$(git ls-remote --refs "$ref" "refs/tags/$tag")
             if [[ -n "$refs" ]]; then
               echo "::error::Tag $tag already exists; refusing to replace it"; exit 1
             fi
-            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-              -f branch=main -f head_sha="$GITHUB_SHA" -F per_page=20 |
-              jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | map(select(.event == "push" or .event == "workflow_dispatch")) | .[0] | .head_sha == $sha and .conclusion == "success"' ||
-              { echo "::error::The latest main CI for this exact commit must pass before publishing"; exit 1; }
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+                -f branch=main -f head_sha="$SOURCE_SHA" -F per_page=20 |
+                jq -e --arg sha "$SOURCE_SHA" '.workflow_runs | map(select(.event == "push" or .event == "workflow_dispatch")) | .[0] | .head_sha == $sha and .conclusion == "success"' ||
+                { echo "::error::The latest main CI for this exact commit must pass before publishing"; exit 1; }
+            fi
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$tag"
+            echo "build=true"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: mlugg/setup-zig@v2
+        if: steps.validate.outputs.build == 'true'
         with:
           version: ${{ env.ZIG_VERSION }}
 
+      - name: Install Linux desktop build dependencies
+        if: steps.validate.outputs.build == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev
+
       - name: Build and verify release packages
+        if: steps.validate.outputs.build == 'true'
         env:
           TAG: ${{ steps.validate.outputs.tag }}
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ steps.validate.outputs.publish }}
         run: |
-          ci/package.sh dist
-          (cd dist && sha256sum -c SHA256SUMS)
-          tar -xzf "dist/zigproxy-${TAG#v}-x86_64-linux.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/zigproxy-${TAG#v}-x86_64-linux/zigproxy" version
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PUBLISH" == true ]]; then
-            cp ".github/release-notes/$TAG.md" dist/release-notes.md
+          ci/package.sh release-dist
+          (cd release-dist && sha256sum -c --strict SHA256SUMS)
+          test "$(wc -l < release-dist/SHA256SUMS)" -eq 6
+          check_version() {
+            local version
+            # Zig's existing version command writes its text to stderr.
+            version=$("$1" version 2>&1)
+            if [[ "$version" != "zigproxy ${TAG#v}" ]]; then
+              printf '::error::Unexpected version from %s: %s\n' "$1" "$version"
+              return 1
+            fi
+            printf '%s\n' "$version"
+          }
+          name="zigproxy-${TAG#v}"
+          tar -xzf "release-dist/$name-x86_64-linux.tar.gz" -C "$RUNNER_TEMP"
+          check_version "$RUNNER_TEMP/$name-x86_64-linux/zigproxy"
+          tar -xzf "release-dist/$name-x86_64-linux-desktop.tar.gz" -C "$RUNNER_TEMP"
+          test -s "$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy.desktop"
+          check_version "$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy"
+          if [[ "$PUBLISH" == true ]]; then
+            cp ".github/release-notes/$TAG.md" release-dist/release-notes.md
           fi
 
       - uses: actions/upload-artifact@v4
+        if: steps.validate.outputs.build == 'true'
         with:
           name: release-packages
-          path: dist/
+          path: release-dist/
           if-no-files-found: error
           retention-days: 3
 
-  publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+  linux-release-smoke:
     needs: package
-    runs-on: ubuntu-latest
+    if: needs.package.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: release-dist
+      - name: Install Linux desktop runtime and smoke tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-6 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 xvfb x11-utils imagemagick fonts-noto-cjk
+      - name: Open the app from the extracted release in both themes
+        env:
+          TAG: ${{ needs.package.outputs.tag }}
+        run: |
+          name="zigproxy-${TAG#v}-x86_64-linux-desktop"
+          tar -xzf "release-dist/$name.tar.gz" -C "$RUNNER_TEMP"
+          APP="$RUNNER_TEMP/$name/zigproxy-app" \
+            xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-smoke.sh "$RUNNER_TEMP/release-shots"
+
+  windows-release-smoke:
+    needs: package
+    if: needs.package.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: release-dist
+      - name: Open and close the app from the extracted release ZIP
+        env:
+          TAG: ${{ needs.package.outputs.tag }}
+        shell: pwsh
+        run: |
+          $name = 'zigproxy-' + $env:TAG.Substring(1) + '-x86_64-windows'
+          Expand-Archive -LiteralPath "release-dist/$name.zip" -DestinationPath unpacked
+          if (-not (Test-Path -LiteralPath "unpacked/$name/zigproxy.exe" -PathType Leaf)) {
+            throw 'The CLI is missing from the Windows archive.'
+          }
+          ./ci/windows-desktop-smoke.ps1 -AppPath "unpacked/$name/zigproxy-app.exe"
+
+  publish:
+    if: needs.package.outputs.publish == 'true'
+    needs: [package, linux-release-smoke, windows-release-smoke]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
@@ -110,16 +231,21 @@ jobs:
           TAG: ${{ needs.package.outputs.tag }}
         run: |
           cd dist
-          sha256sum -c SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 5
-          refs=$(git ls-remote --refs "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG")
+          sha256sum -c --strict SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 6
+          ref="https://github.com/$GITHUB_REPOSITORY.git"
+          main=$(git ls-remote --exit-code --refs "$ref" refs/heads/main | cut -f1)
+          if [[ "$main" != "$SOURCE_SHA" ]]; then
+            echo "::error::Release candidate is no longer the tip of main"; exit 1
+          fi
+          refs=$(git ls-remote --refs "$ref" "refs/tags/$TAG")
           if [[ -n "$refs" ]]; then
             echo "::error::Tag $TAG already exists; refusing to publish against it"; exit 1
           fi
           gh release create "$TAG" ./*.tar.gz ./*.zip SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --target "$SOURCE_SHA" \
             --title "zigproxy $TAG" \
             --notes-file release-notes.md
           actual=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
-          test "$actual" = "$GITHUB_SHA"
+          test "$actual" = "$SOURCE_SHA"
