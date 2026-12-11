@@ -50,6 +50,7 @@ const WNDCLASSEXW = extern struct {
     hIconSm: ?HANDLE = null,
 };
 const PAINTSTRUCT = extern struct { hdc: ?HDC, fErase: BOOL, rcPaint: RECT, fRestore: BOOL, fIncUpdate: BOOL, rgbReserved: [32]u8 };
+const MONITORINFO = extern struct { cbSize: DWORD = @sizeOf(MONITORINFO), rcMonitor: RECT = .{}, rcWork: RECT = .{}, dwFlags: DWORD = 0 };
 const MINMAXINFO = extern struct { ptReserved: POINT, ptMaxSize: POINT, ptMaxPosition: POINT, ptMinTrackSize: POINT, ptMaxTrackSize: POINT };
 const TRACKMOUSEEVENT = extern struct { cbSize: DWORD = @sizeOf(TRACKMOUSEEVENT), dwFlags: DWORD, hwndTrack: HWND, dwHoverTime: DWORD = 0 };
 const COMPOSITIONFORM = extern struct { dwStyle: DWORD, ptCurrentPos: POINT, rcArea: RECT = .{} };
@@ -116,6 +117,9 @@ extern "user32" fn SetCursor(cursor: ?HANDLE) callconv(.winapi) ?HANDLE;
 extern "user32" fn TrackMouseEvent(e: *TRACKMOUSEEVENT) callconv(.winapi) BOOL;
 extern "user32" fn GetDpiForWindow(hwnd: HWND) callconv(.winapi) UINT;
 extern "user32" fn SetProcessDpiAwarenessContext(context: isize) callconv(.winapi) BOOL;
+extern "user32" fn GetWindowRect(hwnd: HWND, r: *RECT) callconv(.winapi) BOOL;
+extern "user32" fn MonitorFromWindow(hwnd: HWND, flags: DWORD) callconv(.winapi) ?HANDLE;
+extern "user32" fn GetMonitorInfoW(monitor: HANDLE, info: *MONITORINFO) callconv(.winapi) BOOL;
 extern "user32" fn SetWindowPos(hwnd: HWND, after: ?HWND, x: i32, y: i32, w: i32, h: i32, flags: UINT) callconv(.winapi) BOOL;
 extern "user32" fn GetKeyState(key: i32) callconv(.winapi) i16;
 extern "user32" fn OpenClipboard(hwnd: ?HWND) callconv(.winapi) BOOL;
@@ -186,6 +190,7 @@ const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x80000000));
 const SW_SHOW = 5;
 const SW_HIDE = 0;
 const SWP_NOZORDER = 0x0004;
+const MONITOR_DEFAULTTONEAREST = 2;
 const SWP_NOMOVE = 0x0002;
 const SWP_NOACTIVATE = 0x0010;
 const DT_CENTER = 0x1;
@@ -698,6 +703,12 @@ fn wndProc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) callconv(.winapi) LRES
         WM_GETMINMAXINFO => {
             const info: *MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lp)));
             info.ptMinTrackSize = .{ .x = w.u.px(980), .y = w.u.px(620) };
+            // Never ask for more than the screen has room for, or the
+            // window could not be made to fit at a large scale.
+            if (workArea(hwnd)) |work| {
+                info.ptMinTrackSize.x = @min(info.ptMinTrackSize.x, work.right - work.left);
+                info.ptMinTrackSize.y = @min(info.ptMinTrackSize.y, work.bottom - work.top);
+            }
             return 0;
         },
         WM_DPICHANGED => {
@@ -924,7 +935,14 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
     win.hwnd = hwnd;
     win.launcher.hwnd = hwnd;
     win.setScale(GetDpiForWindow(hwnd));
-    _ = SetWindowPos(hwnd, null, 0, 0, win.u.px(1240), win.u.px(820), SWP_NOZORDER | SWP_NOMOVE);
+    // Windows picks where the window starts; keep that, but make the whole
+    // window, frame and title bar included, fit the work area of its
+    // screen: 1240x820 at 150% is taller than a 1920x1080 screen.
+    var placed: RECT = .{};
+    _ = GetWindowRect(hwnd, &placed);
+    var r: RECT = .{ .left = placed.left, .top = placed.top, .right = placed.left + win.u.px(1240), .bottom = placed.top + win.u.px(820) };
+    if (workArea(hwnd)) |work| r = fitInto(r, work);
+    _ = SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
     titleBar(hwnd, win.app.dark());
     _ = ShowWindow(hwnd, SW_SHOW);
     _ = SetTimer(hwnd, 1, 1000, null);
@@ -937,6 +955,38 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
     }
     if (win.launcher.process) |p| windows.CloseHandle(p);
     return 0;
+}
+
+/// The work area of the screen the window is on: the screen less the
+/// taskbar and docked bars.
+fn workArea(hwnd: HWND) ?RECT {
+    const monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) orelse return null;
+    var info: MONITORINFO = .{};
+    if (GetMonitorInfoW(monitor, &info) == 0) return null;
+    return info.rcWork;
+}
+
+/// `want` made no bigger than `work` and moved inside it, only as far as
+/// it has to.
+fn fitInto(want: RECT, work: RECT) RECT {
+    const w = @min(want.right - want.left, work.right - work.left);
+    const h = @min(want.bottom - want.top, work.bottom - work.top);
+    const x = std.math.clamp(want.left, work.left, work.right - w);
+    const y = std.math.clamp(want.top, work.top, work.bottom - h);
+    return .{ .left = x, .top = y, .right = x + w, .bottom = y + h };
+}
+
+test "a window is made to fit the work area" {
+    const work: RECT = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1008 };
+    // 1240x820 at 150%, where Windows put it on the CI machine.
+    try std.testing.expectEqual(RECT{ .left = 60, .top = 0, .right = 1920, .bottom = 1008 }, fitInto(.{ .left = 228, .top = 228, .right = 2088, .bottom = 1458 }, work));
+    // Fits already: left alone.
+    try std.testing.expectEqual(RECT{ .left = 104, .top = 104, .right = 1344, .bottom = 924 }, fitInto(.{ .left = 104, .top = 104, .right = 1344, .bottom = 924 }, work));
+    // Only hangs off the right: moved left, size kept.
+    try std.testing.expectEqual(RECT{ .left = 680, .top = 50, .right = 1920, .bottom = 870 }, fitInto(.{ .left = 900, .top = 50, .right = 2140, .bottom = 870 }, work));
+    // A work area that does not start at the origin, as on a second screen.
+    const right: RECT = .{ .left = 1920, .top = 40, .right = 3200, .bottom = 1024 };
+    try std.testing.expectEqual(RECT{ .left = 1920, .top = 40, .right = 3200, .bottom = 1024 }, fitInto(.{ .left = 1800, .top = 0, .right = 3660, .bottom = 1230 }, right));
 }
 
 test "text crosses between UTF-8 and UTF-16" {
