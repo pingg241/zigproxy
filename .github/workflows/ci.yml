@@ -156,6 +156,10 @@ jobs:
           APP=ui-test/bin/zigproxy-app RELEASE_APP=bundle/bin/zigproxy-app \
             xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-flow.sh
           echo "Linux desktop: a proxy and a rule added by clicks were saved and still there after reopening." >> "$GITHUB_STEP_SUMMARY"
+      - name: Show the pages with sample connections
+        run: |
+          APP=ui-test/bin/zigproxy-app xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-sample.sh shots/sample
+          echo "Linux desktop: connections, rules and proxies shown with sample traffic in both looks." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: zigproxy-linux-desktop-screenshots

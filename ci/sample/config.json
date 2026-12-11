@@ -1,0 +1,15 @@
+{
+  "proxies": [
+    { "id": 1, "name": "socks", "type": "socks5", "host": "127.0.0.1", "port": 1080 },
+    { "id": 2, "name": "office", "type": "http", "host": "proxy.lan", "port": 3128, "username": "me", "password": "secret" },
+    { "id": 3, "name": "both", "type": "chain", "hops": [2, 1] }
+  ],
+  "default_proxy": 1,
+  "rules": [
+    { "processes": ["telemetry*"], "action": "block" },
+    { "processes": ["curl"], "hosts": ["*.example.com", "10.0.0.0/8"], "ports": ["443", "8000-8999"], "protocol": "tcp", "action": "proxy", "proxy": 3 },
+    { "processes": ["/opt/*/firefox"], "action": "proxy" },
+    { "processes": ["dig"], "protocol": "udp", "localhost": true, "action": "direct" }
+  ],
+  "udp_fallback": "block"
+}
