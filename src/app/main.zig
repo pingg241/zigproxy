@@ -1,5 +1,6 @@
 //! zigproxy: send chosen applications' traffic through proxies, by rule.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -87,7 +88,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (config.usesLoopback()) ", intercepts loopback" else "",
             });
         },
-        .run => |r| run(init.gpa, init.io, r) catch |err| {
+        .run => |r| runIo(init, r) catch |err| {
             log.err("{t}", .{err});
             return 1;
         },
@@ -119,6 +120,24 @@ fn load(gpa: Allocator, io: Io, path: []const u8, why: ?*Config.Diagnostic) ?Con
         } },
     );
     return config;
+}
+
+/// Windows commits the whole of a new thread's initial stack size, while
+/// other systems only reserve it. Each connection through the relay takes
+/// about three threads, and with the default 16 MiB each the system's commit
+/// limit stopped the relay at around 500 connections. Stacks still grow on
+/// demand up to the reservation the executable sets.
+const windows_stack_commit = 256 * 1024;
+
+fn runIo(init: std.process.Init, r: Run) !void {
+    if (builtin.os.tag != .windows) return run(init.gpa, init.io, r);
+    var threaded: Io.Threaded = .init(init.gpa, .{
+        .stack_size = windows_stack_commit,
+        .argv0 = .init(init.minimal.args),
+        .environ = init.minimal.environ,
+    });
+    defer threaded.deinit();
+    return run(init.gpa, threaded.io(), r);
 }
 
 fn run(gpa: Allocator, io: Io, r: Run) !void {
