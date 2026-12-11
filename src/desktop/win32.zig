@@ -284,6 +284,7 @@ const font_count = ui.font_count;
 const cjk_face = W("Microsoft YaHei UI");
 
 const face_names = blk: {
+    @setEvalBranchQuota(20_000);
     var out: [fonts.files.len][*:0]const u16 = undefined;
     for (fonts.files, 0..) |f, i| out[i] = W(f.family);
     break :blk out;
@@ -307,6 +308,11 @@ fn isHigh(u: u16) bool {
 /// Code units in the character at `i`.
 fn unitsAt(text: []const u16, i: usize) usize {
     return if (isHigh(text[i]) and i + 1 < text.len) 2 else 1;
+}
+
+/// `n`, moved back so it does not split a surrogate pair.
+fn cut(text: []const u16, n: usize) usize {
+    return if (n > 0 and n < text.len and isHigh(text[n - 1])) n - 1 else n;
 }
 
 /// Whether the character at `i` needs the system's Chinese font.
@@ -487,11 +493,17 @@ const Window = struct {
             // Cut it with "…" where it no longer fits.
             const dots = [_]u16{0x2026};
             const dw = w.textWidth(dc, t.font, &dots);
-            var n = text.len;
-            while (n > 0 and w.textWidth(dc, t.font, text[0..n]) + dw > t.r.w) {
-                n -= 1;
-                if (n > 0 and isHigh(text[n - 1])) n -= 1;
+            // The longest prefix that still fits beside it, by halving:
+            // `lo` always fits, `hi` never does.
+            var lo: usize = 0;
+            var hi: usize = text.len;
+            while (hi - lo > 1) {
+                var mid = cut(text, lo + (hi - lo) / 2);
+                if (mid <= lo) mid = lo + unitsAt(text, lo);
+                if (mid >= hi) break;
+                if (w.textWidth(dc, t.font, text[0..mid]) + dw <= t.r.w) lo = mid else hi = mid;
             }
+            const n = lo;
             buf[n] = dots[0];
             text = buf[0 .. n + 1];
             tw = w.textWidth(dc, t.font, text);
@@ -936,4 +948,12 @@ test "text crosses between UTF-8 and UTF-16" {
     try std.testing.expectEqualSlices(u16, &.{ 'a', 0xFFFD, 'b' }, widen("a\xffb", &wide));
     try std.testing.expectEqualStrings("\u{FFFD}", narrow(&.{0xD800}, &back));
     try std.testing.expectEqual(0x0C41C2, rgb(0xC2410C));
+}
+
+test "a cut never splits a surrogate pair" {
+    const s = [_]u16{ 'a', 0xD83D, 0xDE00, 'b' };
+    try std.testing.expectEqual(@as(usize, 1), cut(&s, 1));
+    try std.testing.expectEqual(@as(usize, 1), cut(&s, 2));
+    try std.testing.expectEqual(@as(usize, 3), cut(&s, 3));
+    try std.testing.expectEqual(@as(usize, 4), cut(&s, 4));
 }
