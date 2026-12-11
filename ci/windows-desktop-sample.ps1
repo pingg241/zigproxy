@@ -13,8 +13,9 @@
 # The pictures and dpi.txt land in .\zigproxy-shots. dpi.txt records the
 # DPI the window really had (96 is 100%, 144 is 150%).
 #
-# -TryScale is for throwaway CI machines only: it changes the main
-# display's scale for the run and puts it back afterwards.
+# -TryScale is for throwaway GitHub Actions machines only and refuses to run
+# anywhere else: it changes the main display's scale for the run, checks that
+# the window really gets the matching DPI, and puts the scale back afterwards.
 param(
   [Parameter(Mandatory)][string] $AppPath,
   [string] $OutDir = 'zigproxy-shots',
@@ -23,6 +24,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($TryScale -gt 0 -and $env:GITHUB_ACTIONS -ne 'true') {
+  throw '-TryScale changes the display scale of this computer and is only for throwaway GitHub Actions machines. Choose the scale in Settings > System > Display instead, then run this script without -TryScale.'
+}
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
 using System;
@@ -141,91 +145,6 @@ New-Item -ItemType Directory -Force -Path $scratch | Out-Null
 $report = New-Object System.Collections.Generic.List[string]
 function Say([string] $line) { Write-Host $line; $report.Add($line) }
 
-# ------------------------------------------------------- display scale ---
-
-$restoreScale = 0
-if ($TryScale -gt 0) {
-  if ([Scale]::Read()) {
-    Say "Display scale before: $([Scale]::CurPct)% (this display offers $([Scale]::MinPct)% to $([Scale]::MaxPct)%)"
-    if ([Scale]::CurPct -ne $TryScale) {
-      $before = [Scale]::CurPct
-      if ([Scale]::Change($TryScale)) {
-        $restoreScale = $before
-        Start-Sleep -Seconds 2
-        [void][Scale]::Read()
-        Say "Display scale after asking for ${TryScale}%: $([Scale]::CurPct)%"
-      } else {
-        Say "Could not set the display scale to ${TryScale}%: $([Scale]::Note)"
-      }
-    }
-  } else {
-    Say "Could not read the display scale: $([Scale]::Note)"
-  }
-}
-Say "Screen: $([Win]::GetSystemMetrics(0))x$([Win]::GetSystemMetrics(1)) pixels"
-
-# ------------------------------------------- stand-in control interface ---
-
-$token = -join ((1..32) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
-$sample = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $here 'sample/state.json')
-$shared = [hashtable]::Synchronized(@{ Listener = $null; Error = $null })
-$server = [powershell]::Create()
-[void]$server.AddScript({
-  param($port, $token, $sample, $shared)
-  try {
-    $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, $port)
-    $listener.Start()
-    $shared.Listener = $listener
-    $boot = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    while ($true) {
-      $client = $listener.AcceptTcpClient()
-      try {
-        $stream = $client.GetStream()
-        $reader = New-Object System.IO.StreamReader ($stream, [Text.Encoding]::ASCII, $false, 1024, $true)
-        $auth = ''
-        while ($true) {
-          $line = $reader.ReadLine()
-          if ($null -eq $line -or $line -eq '') { break }
-          if ($line -like 'Authorization:*') { $auth = $line.Substring(14).Trim() }
-        }
-        if ($auth -ne "Bearer $token") {
-          $head = "HTTP/1.1 401 Unauthorized`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
-          $bytes = [Text.Encoding]::ASCII.GetBytes($head)
-          $stream.Write($bytes, 0, $bytes.Length)
-          continue
-        }
-        $doc = $sample | ConvertFrom-Json
-        $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        $up = ($now - $boot) / 1000
-        $s = $doc.state
-        $s | Add-Member platform 'windows'
-        $s | Add-Member redirect 'WinDivert'
-        $s | Add-Member now_ms $now
-        $s | Add-Member started_ms ($now - [int64]$doc.uptime_s * 1000)
-        $s.totals.sent = [int64]$s.totals.sent + [int64]($up * $doc.rate.sent_per_s)
-        $s.totals.received = [int64]$s.totals.received + [int64]($up * $doc.rate.received_per_s)
-        foreach ($f in $s.flows) {
-          $f | Add-Member start_ms ($now - [int64]$f.age_s * 1000)
-          $f | Add-Member end_ms 0
-          $f.PSObject.Properties.Remove('age_s')
-        }
-        $body = [Text.Encoding]::UTF8.GetBytes(($s | ConvertTo-Json -Depth 6 -Compress))
-        $head = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n"
-        $bytes = [Text.Encoding]::ASCII.GetBytes($head)
-        $stream.Write($bytes, 0, $bytes.Length)
-        $stream.Write($body, 0, $body.Length)
-      } catch {
-        $shared.Error = $_.ToString()
-      } finally {
-        $client.Close()
-      }
-    }
-  } catch {
-    if ($null -eq $shared.Error) { $shared.Error = $_.ToString() }
-  }
-}).AddArgument($Port).AddArgument($token).AddArgument($sample).AddArgument($shared)
-$serverRun = $server.BeginInvoke()
-
 # ------------------------------------------------------------- pictures ---
 
 function Capture([IntPtr] $hwnd) {
@@ -283,7 +202,96 @@ function NextTab([IntPtr] $hwnd, [double] $s, [int] $from) {
 $savedAppData = $env:APPDATA
 $savedLocalAppData = $env:LOCALAPPDATA
 $failed = $null
+$restoreScale = 0
+$server = $null
+$shared = [hashtable]::Synchronized(@{ Listener = $null; Error = $null })
+# Everything that changes this machine happens inside this try, so the
+# finally below puts it back whatever fails.
 try {
+  # ------------------------------------------------------- display scale ---
+
+  if ($TryScale -gt 0) {
+    if ([Scale]::Read()) {
+      Say "Display scale before: $([Scale]::CurPct)% (this display offers $([Scale]::MinPct)% to $([Scale]::MaxPct)%)"
+      if ([Scale]::CurPct -ne $TryScale) {
+        $before = [Scale]::CurPct
+        # Put back afterwards even if the change half went through.
+        $restoreScale = $before
+        if ([Scale]::Change($TryScale)) {
+          Start-Sleep -Seconds 2
+          [void][Scale]::Read()
+          Say "Display scale after asking for ${TryScale}%: $([Scale]::CurPct)%"
+        } else {
+          Say "Could not set the display scale to ${TryScale}%: $([Scale]::Note)"
+        }
+      }
+    } else {
+      Say "Could not read the display scale: $([Scale]::Note)"
+    }
+  }
+  Say "Screen: $([Win]::GetSystemMetrics(0))x$([Win]::GetSystemMetrics(1)) pixels"
+
+  # ------------------------------------------- stand-in control interface ---
+
+  $token = -join ((1..32) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
+  $sample = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $here 'sample/state.json')
+  $server = [powershell]::Create()
+  [void]$server.AddScript({
+    param($port, $token, $sample, $shared)
+    try {
+      $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, $port)
+      $listener.Start()
+      $shared.Listener = $listener
+      $boot = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+      while ($true) {
+        $client = $listener.AcceptTcpClient()
+        try {
+          $stream = $client.GetStream()
+          $reader = New-Object System.IO.StreamReader ($stream, [Text.Encoding]::ASCII, $false, 1024, $true)
+          $auth = ''
+          while ($true) {
+            $line = $reader.ReadLine()
+            if ($null -eq $line -or $line -eq '') { break }
+            if ($line -like 'Authorization:*') { $auth = $line.Substring(14).Trim() }
+          }
+          if ($auth -ne "Bearer $token") {
+            $head = "HTTP/1.1 401 Unauthorized`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+            $bytes = [Text.Encoding]::ASCII.GetBytes($head)
+            $stream.Write($bytes, 0, $bytes.Length)
+            continue
+          }
+          $doc = $sample | ConvertFrom-Json
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          $up = ($now - $boot) / 1000
+          $s = $doc.state
+          $s | Add-Member platform 'windows'
+          $s | Add-Member redirect 'WinDivert'
+          $s | Add-Member now_ms $now
+          $s | Add-Member started_ms ($now - [int64]$doc.uptime_s * 1000)
+          $s.totals.sent = [int64]$s.totals.sent + [int64]($up * $doc.rate.sent_per_s)
+          $s.totals.received = [int64]$s.totals.received + [int64]($up * $doc.rate.received_per_s)
+          foreach ($f in $s.flows) {
+            $f | Add-Member start_ms ($now - [int64]$f.age_s * 1000)
+            $f | Add-Member end_ms 0
+            $f.PSObject.Properties.Remove('age_s')
+          }
+          $body = [Text.Encoding]::UTF8.GetBytes(($s | ConvertTo-Json -Depth 6 -Compress))
+          $head = "HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n"
+          $bytes = [Text.Encoding]::ASCII.GetBytes($head)
+          $stream.Write($bytes, 0, $bytes.Length)
+          $stream.Write($body, 0, $body.Length)
+        } catch {
+          $shared.Error = $_.ToString()
+        } finally {
+          $client.Close()
+        }
+      }
+    } catch {
+      if ($null -eq $shared.Error) { $shared.Error = $_.ToString() }
+    }
+  }).AddArgument($Port).AddArgument($token).AddArgument($sample).AddArgument($shared)
+  $serverRun = $server.BeginInvoke()
+
   $deadline = [DateTime]::UtcNow.AddSeconds(15)
   while ($null -eq $shared.Listener) {
     if ($shared.Error) { throw "The stand-in control interface did not start: $($shared.Error)" }
@@ -327,6 +335,9 @@ try {
       $bitmap.Dispose()
       Say "${look}: window DPI $dpi ($([math]::Round($s * 100))%), client $size, saved $(Split-Path -Leaf $file)"
       if ($at -lt 0) { throw "No selected tab found on the connections page (DPI $dpi)." }
+      if ($TryScale -gt 0 -and $dpi -ne [int]($TryScale * 96 / 100)) {
+        throw "The window has DPI $dpi, not the $([int]($TryScale * 96 / 100)) that ${TryScale}% gives."
+      }
 
       foreach ($page in 'rules', 'proxies') {
         $next = NextTab $hwnd $s $at
@@ -351,7 +362,7 @@ try {
   $env:APPDATA = $savedAppData
   $env:LOCALAPPDATA = $savedLocalAppData
   if ($shared.Listener) { $shared.Listener.Stop() }
-  [void]$server.BeginStop($null, $null)
+  if ($server) { [void]$server.BeginStop($null, $null) }
   if ($restoreScale -gt 0) {
     if ([Scale]::Change($restoreScale)) { Say "Display scale put back to ${restoreScale}%" }
     else { Say "Could not put the display scale back to ${restoreScale}%: $([Scale]::Note)" }
