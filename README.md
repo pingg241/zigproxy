@@ -228,9 +228,10 @@ and refuses to reuse an existing tag. If no CI run started after the merge,
 run **CI** on `main` manually before publishing. The Windows package does not
 bundle WinDivert.
 
-To build locally, run `ci/package.sh dist` with Zig 0.17.1. The output
-directory must be empty. Verify the archives with
-`(cd dist && sha256sum -c SHA256SUMS)`.
+To build locally on x64 Linux, install the desktop development libraries
+listed above and run `ci/package.sh release-dist` with Zig 0.17.1. The
+output directory must be empty. Verify the archives with
+`(cd release-dist && sha256sum -c --strict SHA256SUMS)`.
 
 ## License
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the release archives into $1 (default dist): one per platform, each
+# Builds the release archives into $1 (default release-dist): one per platform, each
 # a folder with the program, README.md and LICENSE, plus SHA256SUMS. The
 # version is build.zig.zon's. Archives are reproducible: entries sorted,
 # owners and times fixed (to the last commit's, or SOURCE_DATE_EPOCH).
@@ -7,7 +7,7 @@
 # Linux keeps its portable musl CLI and offers a separate glibc desktop bundle.
 set -euo pipefail
 export LC_ALL=C TZ=UTC
-out=${1:-dist}
+out=${1:-release-dist}
 version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
 [ -n "$version" ] || { echo "no version in build.zig.zon" >&2; exit 1; }
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
