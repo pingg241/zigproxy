@@ -9,6 +9,8 @@ import time
 PORT = int(sys.argv[1])
 TOKEN = open(sys.argv[2]).read().strip()
 BOOT = time.time()
+# What the real core reports on this system.
+PLATFORM, REDIRECT = ("windows", "WinDivert") if sys.platform == "win32" else ("linux", "cgroup v2 eBPF")
 STARTED_MS = int(BOOT * 1000) - (2 * 3600 + 14 * 60 + 6) * 1000
 
 # exe, host, port, udp, rule, verdict, via, sent, received, age in seconds
@@ -40,7 +42,7 @@ def state():
             port=port, host=host, rule=rule, verdict=verdict, via=via,
             fallback=False, failed=False, sent=int(sent), received=int(received)))
     return dict(
-        version="0.2.0", platform="linux", redirect="nftables", scope=None, relay_port=24010,
+        version="0.2.0", platform=PLATFORM, redirect=REDIRECT, scope=None, relay_port=24010,
         config_path="", started_ms=STARTED_MS, now_ms=now_ms, generation=1, enabled=True,
         reload=dict(ok=True, message=""),
         # About 8.4 MB/s down and 1.2 MB/s up.
