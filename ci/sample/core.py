@@ -23,6 +23,7 @@ FLOWS = [
     ("/opt/mozilla/firefox", "docs.example.com", 443, False, 2, "proxy", "socks", 6e3, 640e3, 110),
     ("/usr/bin/curl", "", 8443, False, 1, "proxy", "both", 2e3, 14e3, 1),
     ("/usr/bin/ssh", "build-01.lan", 22, False, -1, "direct", "", 22e3, 61e3, 2300),
+    ("/opt/cloudsync/云同步助手-CloudSync-Helper-长名字测试", "sync.云盘.example.cn", 443, False, -1, "direct", "", 12e3, 3.6e5, 64),
     ("/usr/lib/systemd/systemd-resolved", "very-long-subdomain.of.a.content-delivery.example.net", 443, False, -1, "direct", "", 900, 2.4e3, 5),
 ]
 
