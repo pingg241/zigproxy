@@ -57,6 +57,9 @@ pub const Owner = union(enum) {
 };
 
 /// Decides about a packet the driver diverted (never one this program
+/// What `divert` tells `intercept.note`, for diagnosing.
+pub const Note = enum { syn_again, relay_untracked, rst_app, rst_relay };
+
 /// injected). `intercept.owner(key)` says who opened a new connection.
 pub fn divert(r: *Reflector, now_s: i64, p: Packet, seen: Seen, with_loopback: bool, intercept: anytype) Verdict {
     if (p.protocol() != .tcp) return .pass;
@@ -67,13 +70,20 @@ pub fn divert(r: *Reflector, now_s: i64, p: Packet, seen: Seen, with_loopback: b
     if (!seen.outbound) return if (dst.port == r.relay_port) .drop else .pass;
 
     if (src.port == r.relay_port) {
-        const key = r.nat.fromRelay(now_s, dst, flags) orelse return .pass;
+        if (flags.rst) intercept.note(.rst_relay);
+        const key = r.nat.fromRelay(now_s, dst, flags) orelse {
+            intercept.note(.relay_untracked);
+            return .pass;
+        };
         rewrite(p, key.dst, key.app);
         return .reflect;
     }
 
     const key: Nat.Key = .{ .app = src, .dst = dst };
-    const port = r.nat.fromApp(now_s, key, flags) orelse port: {
+    if (flags.rst) intercept.note(.rst_app);
+    const known = r.nat.fromApp(now_s, key, flags);
+    if (known != null and flags.syn and !flags.ack) intercept.note(.syn_again);
+    const port = known orelse port: {
         // Connections opened before interception started go on as they were.
         if (!flags.syn or flags.ack) return .pass;
         // To the relay itself: on this host, at the relay's port.
@@ -147,6 +157,7 @@ const Owners = struct {
         o.asked += 1;
         return o.answer;
     }
+    fn note(_: *Owners, _: Note) void {}
 };
 
 const out: Seen = .{ .outbound = true, .loopback = false };

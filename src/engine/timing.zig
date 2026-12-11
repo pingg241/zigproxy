@@ -30,6 +30,25 @@ pub const Stage = enum {
     owner_table,
     /// Reading that process's executable path (Windows).
     owner_exe,
+    /// Finding who opened a connection among those whose `connect()` the
+    /// socket layer reported (Windows).
+    owner_event,
+    /// The same, when the report came only after the SYN: the wait
+    /// included (Windows).
+    owner_wait,
+};
+
+/// Things that happen to connections on the way, only counted.
+pub const Event = enum {
+    /// A SYN for a connection already open, taken as a retransmission
+    /// (Windows).
+    syn_again,
+    /// A packet from the relay for no connection it knows (Windows).
+    relay_untracked,
+    /// A reset from the application's side (Windows).
+    rst_app,
+    /// A reset from the relay's side (Windows).
+    rst_relay,
 };
 
 /// Bucket 0 holds times under 1 µs, bucket k times from 2^(k-1) µs up to
@@ -45,6 +64,7 @@ const Counter = struct {
 
 const stage_count = std.enums.values(Stage).len;
 var counters: [stage_count]Counter = @splat(.{});
+var events: [std.enums.values(Event).len]std.atomic.Value(u64) = @splat(.init(0));
 
 /// Connections the relay is serving now, and the most at once.
 var active: std.atomic.Value(u64) = .init(0);
@@ -75,6 +95,10 @@ fn bucket(ns: u64) usize {
     return @min(buckets - 1, @as(usize, std.math.log2_int(u64, us)) + 1);
 }
 
+pub fn count(event: Event) void {
+    _ = events[@backingInt(event)].fetchAdd(1, .monotonic);
+}
+
 pub fn opened() void {
     const n = active.fetchAdd(1, .monotonic) + 1;
     _ = peak.fetchMax(n, .monotonic);
@@ -96,12 +120,13 @@ pub fn reset() void {
         c.max_ns.store(0, .monotonic);
         for (&c.histogram) |*h| h.store(0, .monotonic);
     }
+    for (&events) |*e| e.store(0, .monotonic);
     peak.store(active.load(.monotonic), .monotonic);
     dropped.store(0, .monotonic);
 }
 
 /// {"active":…,"peak":…,"dropped":…,"stages":[{"name":…,"count":…,
-/// "sum_ns":…,"max_ns":…,"histogram":[…]},…]}
+/// "sum_ns":…,"max_ns":…,"histogram":[…]},…],"events":{"syn_again":…,…}}
 pub fn writeJson(w: *Io.Writer) Io.Writer.Error!void {
     try w.print("{{\"active\":{d},\"peak\":{d},\"dropped\":{d},\"stages\":[", .{ active.load(.monotonic), peak.load(.monotonic), dropped.load(.monotonic) });
     for (&counters, 0..) |*c, i| {
@@ -118,7 +143,12 @@ pub fn writeJson(w: *Io.Writer) Io.Writer.Error!void {
         }
         try w.writeAll("]}");
     }
-    try w.writeAll("]}");
+    try w.writeAll("],\"events\":{");
+    for (&events, 0..) |*e, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("\"{t}\":{d}", .{ @as(Event, @fromBackingInt(@intCast(i))), e.load(.monotonic) });
+    }
+    try w.writeAll("}}");
 }
 
 test "bucket" {
@@ -133,9 +163,12 @@ test "bucket" {
 test "writeJson" {
     reset();
     record(.relay_dial, 1_500);
+    count(.syn_again);
     var buf: [4096]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     try writeJson(&w);
     const text = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "{\"name\":\"relay_dial\",\"count\":1,\"sum_ns\":1500,\"max_ns\":1500,\"histogram\":[0,1,0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"events\":{\"syn_again\":1,\"relay_untracked\":0") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "}}"));
 }

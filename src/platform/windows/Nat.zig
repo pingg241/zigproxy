@@ -103,6 +103,29 @@ pub fn fromApp(nat: *Nat, now_s: i64, key: Key, flags: TcpFlags) ?u16 {
     return nat.port(s);
 }
 
+/// A set of ports.
+pub const Ports = std.StaticBitSet(1 << 16);
+
+/// Before any connection: keeps `ports` out of use for a hold from `now_s`,
+/// as if connections on them had just closed. The relay's sockets from an
+/// earlier run can still be in TIME_WAIT there, and a SYN that reaches one
+/// of those may go unanswered until the application gives up.
+pub fn holdFirst(nat: *Nat, now_s: i64, ports: *const Ports) void {
+    nat.free = .{};
+    nat.closing = .{};
+    for (nat.entries, 0..) |*e, i| {
+        std.debug.assert(e.state == .free);
+        const s: Slot = @intCast(i);
+        if (ports.isSet(nat.port(s))) {
+            e.* = .{ .key = nowhere, .state = .closing, .at_s = now_s };
+            nat.closing.push(nat.entries, s);
+        } else nat.free.push(nat.entries, s);
+    }
+}
+
+/// The key of a port held for no connection: no packet has these addresses.
+const nowhere: Key = .{ .app = .{ .addr = @splat(0), .port = 0 }, .dst = .{ .addr = @splat(0), .port = 0 } };
+
 /// Gives a new connection its relay-side port.
 pub fn open(nat: *Nat, now_s: i64, key: Key, pid: u32) error{Exhausted}!u16 {
     const s = nat.take(now_s) orelse return error.Exhausted;
@@ -260,6 +283,21 @@ test "ports are reused as late as possible" {
     const c: Key = .{ .app = v4(.{ 10, 0, 0, 4 }, 1), .dst = dst };
     try testing.expectEqual(102, try nat.open(2, c, 1));
     try testing.expectEqual(100, try nat.open(3, a, 1));
+}
+
+test "ports an earlier run left in use are held first" {
+    var nat: Nat = try .init(testing.allocator, .{ .first_port = 100, .count = 3, .hold_s = 120 });
+    defer nat.deinit(testing.allocator);
+    var used: Ports = .empty;
+    used.set(100);
+    used.set(5000); // not one of ours
+    nat.holdFirst(0, &used);
+
+    try testing.expectEqual(101, try nat.open(0, a, 1));
+    try testing.expectEqual(102, try nat.open(0, b, 1));
+    const c: Key = .{ .app = v4(.{ 10, 0, 0, 4 }, 1), .dst = dst };
+    try testing.expectError(error.Exhausted, nat.open(119, c, 1));
+    try testing.expectEqual(100, try nat.open(120, c, 1));
 }
 
 test "when every port is taken, connections silent too long give theirs up" {

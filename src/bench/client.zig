@@ -92,7 +92,9 @@ const Error = error{ Setup, Connect, Transfer, OutOfMemory, WriteFailed };
 
 /// Says on stderr what failed, where and why.
 fn explain(err: Error) void {
-    std.debug.print("{t} during {s}: ", .{ err, phase });
+    std.debug.print("{t} during {s}", .{ err, phase });
+    if (done) |n| std.debug.print(" of connection {d}", .{n + 1});
+    std.debug.print(": ", .{});
     if (last.socks_reply) |code| {
         std.debug.print("the proxy answered {d}\n", .{code});
     } else if (last.closed) {
@@ -108,6 +110,8 @@ fn explain(err: Error) void {
 /// error report. Shared by the streams without locking: when several fail,
 /// any one of them explains the failure.
 var phase: []const u8 = "setup";
+/// In the connections test, how many had finished.
+var done: ?usize = null;
 var last: struct { os: u32 = 0, closed: bool = false, socks_reply: ?u8 = null } = .{};
 
 fn nowNs(io: Io) u64 {
@@ -210,7 +214,8 @@ fn connect(io: Io, gpa: std.mem.Allocator, w: *Io.Writer, a: Args) Error!void {
     const samples = try gpa.alloc(u64, @intCast(a.count));
     defer gpa.free(samples);
     const start = nowNs(io);
-    for (samples) |*sample| {
+    for (samples, 0..) |*sample, i| {
+        done = i;
         const t0 = nowNs(io);
         const s = try open(a);
         defer s.close();

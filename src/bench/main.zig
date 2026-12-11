@@ -118,6 +118,8 @@ const timing_stages = [_]struct { name: []const u8, label: []const u8 }{
     .{ .name = "divert_other", .label = "Handling any other TCP packet (Windows)" },
     .{ .name = "owner_table", .label = "Reading the TCP table (Windows)" },
     .{ .name = "owner_exe", .label = "Reading the program's path (Windows)" },
+    .{ .name = "owner_event", .label = "Finding the owner from connect() reports (Windows)" },
+    .{ .name = "owner_wait", .label = "Waiting for a late connect() report (Windows)" },
 };
 
 /// Must match src/engine/timing.zig: bucket 0 is under 1 µs, bucket k
@@ -150,9 +152,17 @@ const StageStat = struct {
     }
 };
 
+const Events = struct {
+    syn_again: u64 = 0,
+    relay_untracked: u64 = 0,
+    rst_app: u64 = 0,
+    rst_relay: u64 = 0,
+};
+
 const Timing = struct {
     peak: u64 = 0,
     dropped: u64 = 0,
+    events: Events = .{},
     stages: [timing_stages.len]StageStat = @splat(.{}),
 };
 
@@ -187,7 +197,18 @@ const Cell = struct {
 const Memory = struct { idle_rss: u64 = 0, peak_rss: u64 = 0 };
 
 pub fn main(init: std.process.Init) !u8 {
-    const io = init.io;
+    // As zigproxy does on Windows (see src/app/main.zig): the mock servers
+    // take a thread or two per connection, and the default 16 MiB committed
+    // for each would meet the system's commit limit in the held connections
+    // test, for this process and then for zigproxy.
+    var threaded: Io.Threaded = if (builtin.os.tag == .windows) .init(init.gpa, .{
+        .stack_size = 256 * 1024,
+        .argv0 = .init(init.minimal.args),
+        .environ = init.minimal.environ,
+    }) else undefined;
+    _ = &threaded;
+    defer if (builtin.os.tag == .windows) threaded.deinit();
+    const io = if (builtin.os.tag == .windows) threaded.io() else init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var quick = false;
     var reps: usize = 3;
@@ -368,9 +389,18 @@ fn measure(io: Io, running: ?*Running, scope: *const Scope, sc: Scenario, step: 
     }
     var line: [512]u8 = undefined;
     const len = try reader.interface.readSliceShort(&line);
-    switch (try child.wait(io)) {
-        .exited => |code| if (code != 0) return error.ClientFailed,
-        else => return error.ClientFailed,
+    const ok = switch (try child.wait(io)) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        // What zigproxy saw meanwhile, to set beside the client's account.
+        if (running) |r| if (r.readTiming(io)) |t| {
+            const e = t.events;
+            std.debug.print("  zigproxy saw: {d} SYNs again on open connections, {d} relay packets for no connection, " ++
+                "{d} resets from applications, {d} from the relay; at most {d} relay connections open, {d} dropped\n", .{ e.syn_again, e.relay_untracked, e.rst_app, e.rst_relay, t.peak, t.dropped });
+        };
+        return error.ClientFailed;
     }
     try parse(&s, line[0..len]);
     if (running) |r| {
@@ -395,9 +425,10 @@ fn parseTiming(body: []const u8) !Timing {
         peak: u64,
         dropped: u64,
         stages: []const struct { name: []const u8, count: u64, sum_ns: u64, max_ns: u64, histogram: []const u64 },
+        events: Events = .{},
     };
     const parsed = try std.json.parseFromSlice(Json, fba.allocator(), body, .{ .ignore_unknown_fields = true });
-    var t: Timing = .{ .peak = parsed.value.peak, .dropped = parsed.value.dropped };
+    var t: Timing = .{ .peak = parsed.value.peak, .dropped = parsed.value.dropped, .events = parsed.value.events };
     for (parsed.value.stages) |stage| for (timing_stages, 0..) |known, i| {
         if (!std.mem.eql(u8, stage.name, known.name)) continue;
         var st: StageStat = .{ .count = stage.count, .sum_ns = stage.sum_ns, .max_ns = stage.max_ns };
@@ -848,7 +879,8 @@ const Running = struct {
         while (true) {
             // (Its lines are short: a longer one ends the reading too.)
             const line = reader.interface.takeDelimiterInclusive('\n') catch return;
-            if (std.mem.startsWith(u8, line, "warning") or std.mem.startsWith(u8, line, "error"))
+            // All but the line per connection and debugging: a crash too.
+            if (!std.mem.startsWith(u8, line, "info") and !std.mem.startsWith(u8, line, "debug"))
                 std.debug.print("  zigproxy: {s}", .{line});
         }
     }
