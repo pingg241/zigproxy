@@ -199,14 +199,19 @@ pub fn parse(gpa: Allocator, json: []const u8, diag: *Diagnostic) ParseError!Con
     const default_proxy: ?u32 = if (spec.default_proxy) |id|
         indexOf(proxies, id) orelse return fail(diag, "default_proxy {d} does not exist", .{id})
     else if (proxies.len > 0) 0 else null;
+    const rules = try compileRules(a, proxies, default_proxy, spec.rules, diag);
+    const source = try a.dupe(u8, json);
+    // The arena is copied last: a copy taken before the final allocation
+    // would not know the buffers that allocation added, and deinit would
+    // never free them.
     return .{
         .arena = arena,
         .enabled = spec.enabled,
         .proxies = proxies,
-        .rules = try compileRules(a, proxies, default_proxy, spec.rules, diag),
+        .rules = rules,
         .relay = spec.relay,
         .udp_fallback = spec.udp_fallback,
-        .source = try a.dupe(u8, json),
+        .source = source,
     };
 }
 
@@ -417,6 +422,19 @@ test "the configuration does not borrow from its text" {
     try testing.expectEqualStrings("proxy.lan", c.proxies[1].hops[0].host);
     try testing.expectEqualStrings("curl", c.rules[1].processes[0]);
     try testing.expect(!c.usesLoopback());
+}
+
+test "deinit frees everything parse allocated, however large the text" {
+    // A long text makes the last allocations take buffers of their own,
+    // which a stale copy of the arena would leak (the leak checker sees it).
+    const text = try testing.allocator.alloc(u8, sample.len + 64 * 1024);
+    defer testing.allocator.free(text);
+    @memcpy(text[0..sample.len], sample);
+    @memset(text[sample.len..], ' ');
+    var diag: Diagnostic = .{};
+    var c = try parse(testing.allocator, text, &diag);
+    defer c.deinit();
+    try testing.expectEqual(text.len, c.source.len);
 }
 
 test "disabled configuration sends everything direct" {
