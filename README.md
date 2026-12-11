@@ -243,64 +243,63 @@ report is in the job summary. It is not a gate for merging: the same
 commit can measure quite differently from one runner to the next (on
 Windows, 37 to 107 MiB/s for one upload through zigproxy), so compare
 columns within one run, and compare two commits by running both on the
-same machine. These are from one run of commit bc866b5.
+same machine. These are from one run of commit d50b6ca.
 
-**Linux** (AMD EPYC 7763, kernel 7.0):
+**Linux** (Intel Xeon 6975P-C, kernel 7.0):
 
 | | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |
 |---|---:|---:|---:|---:|
-| TCP upload, 1 connection (MiB/s) | 4232 | 1754 | 1644 | 1408 |
-| TCP download, 1 connection (MiB/s) | 2700 | 1941 | 1670 | 1598 |
-| TCP upload, 8 connections (MiB/s) | 8989 | 4093 | 3414 | 2599 |
-| New connections per second | 8074 | 3270 | 2852 | 1841 |
-| Connect + first byte, p50 / p99 (µs) | 86 / 123 | 267 / 322 | 292 / 356 | 481 / 574 |
-| Round trip on an open connection, p50 (µs) | 30 | 68 | 75 | 106 |
-| UDP round trip, p50 (µs) | 33 | | 85 | 120 |
-| UDP flood: delivered (MiB/s), lost | 202, 0% | | 79, 35% | 57, 57% |
+| TCP upload, 1 connection (MiB/s) | 6366 | 3418 | 2919 | 2608 |
+| TCP download, 1 connection (MiB/s) | 6374 | 3908 | 3492 | 2915 |
+| TCP upload, 8 connections (MiB/s) | 14747 | 7059 | 6471 | 4344 |
+| New connections per second | 19321 | 6516 | 6111 | 3754 |
+| Connect + first byte, p50 / p99 (µs) | 41 / 64 | 132 / 186 | 148 / 201 | 251 / 320 |
+| Round trip on an open connection, p50 (µs) | 10 | 14 | 15 | 72 |
+| UDP round trip, p50 (µs) | 8 | | 66 | 78 |
+| UDP flood: delivered (MiB/s), lost | 600, 0% | | 270, 43% | 163, 68% |
 
-No run failed. zigproxy itself used 0.5 to 0.75 s of CPU per GiB relayed
-and about 0.35 s per 1000 connections. It held 1000 open connections at
-once, at about 860 KiB of memory and 3 threads each, and used 4 MiB when
+No run failed. zigproxy itself used 0.3 to 0.35 s of CPU per GiB relayed
+and about 0.18 s per 1000 connections. It held 1000 open connections at
+once, at about 860 KiB of memory and 3 threads each, and used 5 MiB when
 idle.
 
-**Windows** (Windows Server 2025, AMD EPYC 7763):
+**Windows** (Windows Server 2025, Intel Xeon Platinum 8573C):
 
 | | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |
 |---|---:|---:|---:|---:|
-| TCP upload, 1 connection (MiB/s) | 3296 | 1207 | 54 | 42 |
-| TCP download, 1 connection (MiB/s) | 2213 | 994 | 203 | 147 ¹ |
-| TCP upload, 8 connections (MiB/s) | 4982 | 2456 | 185 | 112 |
-| New connections per second | 3125 | 1401 | 41 ¹ | 46 |
-| Connect + first byte, p50 / p99 (µs) | 251 / 368 | 618 / 792 | 23125 / 34601 ¹ | 17419 / 22199 |
-| Round trip on an open connection, p50 (µs) | 42 | 96 | 349 | 531 |
-| UDP round trip, p50 (µs) | 44 | | 227 | 355 |
-| UDP flood: delivered (MiB/s), lost | 278, 0.4% | | 10, 77% | 4, 89% |
+| TCP upload, 1 connection (MiB/s) | 4611 | 1511 | 181 | 146 |
+| TCP download, 1 connection (MiB/s) | 3807 | 1387 | 275 | 192 |
+| TCP upload, 8 connections (MiB/s) | 7536 | 2664 | 238 | 176 |
+| New connections per second | 4352 | 1935 | 724 | 440 |
+| Connect + first byte, p50 / p99 (µs) | 181 / 295 | 455 / 775 | 1280 / 1915 | 2176 / 2676 |
+| Round trip on an open connection, p50 (µs) | 38 | 87 | 284 | 423 |
+| UDP round trip, p50 (µs) | 27 | | 174 | 290 |
+| UDP flood: delivered (MiB/s), lost | 357, 6% | | 13, 83% | 7, 91% |
 
-¹ The median of the two rounds that succeeded; the third failed. In the
-connection test, a connection was closed before its first byte came
-back; in the download, connecting timed out after 30 s. These are two
-different failures, and neither cause is known yet.
-
-zigproxy itself used 5.7 to 8.8 s of CPU per GiB and 18 to 24 s per 1000
-connections, about 190 KiB per held connection and 17 MiB when idle.
+No run failed. zigproxy itself used 4.3 to 6.3 s of CPU per GiB and 1.6
+to 2.4 s per 1000 connections. It held 1000 open connections at once
+with none dropped, at about 190 KiB each, and used 18 MiB when idle.
 
 What this shows:
 
 - On Linux, an intercepted program gets about what it would get by using a
   SOCKS5 proxy itself. The cost is the relay's extra copy through user
   space; the eBPF redirect adds little.
-- On Windows, interception costs far more: bulk transfers run at a tenth
-  to a hundredth of direct, and each new connection takes about 20 ms.
-  Where that time goes is not measured yet; the per-packet path through
-  WinDivert and the lookup of which program owns a connection are the
-  first suspects.
-- On Windows, about 500 connections could be held open through the
-  `direct` rule and 340 through SOCKS5. At that point zigproxy logged
-  "too busy, dropping a connection": it could not start the work for a
-  new connection. Through SOCKS5 the connection was closed with no
-  warning from zigproxy, which suggests that the benchmark's own SOCKS5
-  proxy gave out first; that is not proven. The cause of either limit is
-  not known yet.
+- On Windows, a new connection through zigproxy takes about 1.3 ms
+  (`direct`) to 2.2 ms (SOCKS5). It used to take about 20 ms, almost all
+  of it spent reading the system's TCP table twice to learn which program
+  opened the connection; zigproxy now learns that from WinDivert's
+  connect() reports. zigproxy's own timing, at `GET /api/timing` on the
+  control interface, shows what is left: about 45 µs per connection to
+  read the program's path, and the time to connect onward.
+- On Windows, bulk transfers still run at a fifteenth to a thirtieth of
+  direct. Every packet goes through WinDivert to user space and back; that
+  path is the next thing to measure.
+- On Windows, zigproxy now starts each thread with 256 KiB of committed
+  stack instead of 16 MiB, so it is no longer limited to about 500 held
+  connections. It also keeps clear, for two minutes after it starts, the
+  relay-side ports that an earlier run left in TIME_WAIT, so the first
+  connections after a quick restart no longer time out.
 - UDP floods lose many datagrams through the relay on both systems; UDP
   round trips at a normal pace lost none.
 
