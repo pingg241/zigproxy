@@ -86,7 +86,7 @@ agent shows its password prompt; the app itself runs as you. Choosing a
 program and the question when closing while zigproxy runs use `zenity` or
 `kdialog` when one is installed. Building it needs the X11, cairo and
 pango development packages (on Debian and Ubuntu: `libx11-dev
-libcairo2-dev libpango1.0-dev`); `-Ddesktop=false` leaves it out.
+libcairo2-dev libpango1.0-dev libfontconfig-dev`); `-Ddesktop=false` leaves it out.
 `share/applications/zigproxy.desktop` puts it in the desktop's app list
 when the install prefix is on `PATH`.
 
@@ -99,6 +99,13 @@ The app's pages, drawing and behaviour are platform-neutral and tested
 without a window (`zig build test-desktop-flow`): adding a proxy and a
 rule, starting, a reload changing zigproxy's state, and stopping, against
 the real control interface in-process with nothing intercepted.
+
+The window carries its own Latin typefaces so it looks the same on every
+machine: IBM Plex Sans and Mono for the light look, Geist and Geist Mono
+for the dark one, cut down to the characters the app uses and renamed
+"Zigproxy …" as their licence asks. Chinese text uses the system's
+fonts. Both are under the SIL Open Font License, included as
+`OFL-IBM-Plex.txt` and `OFL-Geist.txt`; `ci/make-fonts.py` rebuilds them.
 
 ### Control interface
 

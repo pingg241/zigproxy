@@ -122,6 +122,8 @@ client: ?Client = null,
 /// When the current start was requested.
 started_at: i64 = 0,
 state: ?std.json.Parsed(State) = null,
+/// Throughput, from successive totals: bytes per second each way.
+rate: struct { at_ms: i64 = 0, sent: u64 = 0, received: u64 = 0, up: u64 = 0, down: u64 = 0 } = .{},
 notice: Notice = .{},
 pending: ?Action = null,
 
@@ -376,7 +378,29 @@ pub fn tick(app: *App) void {
     };
     if (app.state) |*s| s.deinit();
     app.state = parsed;
+    app.measureRate(&app.state.?.value);
     if (app.core != .stopping) app.core = .running;
+}
+
+/// Throughput since the previous state. A restarted core starts its totals
+/// again from zero, which reads as no traffic rather than a negative rate.
+fn measureRate(app: *App, s: *const State) void {
+    const t = s.totals;
+    const r = &app.rate;
+    const dt = s.now_ms - r.at_ms;
+    if (r.at_ms > 0 and dt > 0) {
+        const ms: u64 = @intCast(dt);
+        r.up = if (t.sent >= r.sent) (t.sent - r.sent) * 1000 / ms else 0;
+        r.down = if (t.received >= r.received) (t.received - r.received) * 1000 / ms else 0;
+    } else if (dt < 0 or r.at_ms == 0) {
+        r.up = 0;
+        r.down = 0;
+    }
+    if (dt != 0 or r.at_ms == 0) {
+        r.at_ms = s.now_ms;
+        r.sent = t.sent;
+        r.received = t.received;
+    }
 }
 
 /// zigproxy stopped answering.
@@ -396,6 +420,7 @@ fn dropClient(app: *App) void {
     app.core = .stopped;
     if (app.state) |*s| s.deinit();
     app.state = null;
+    app.rate = .{};
 }
 
 /// Runs the action the last frame asked for, if any.
@@ -522,7 +547,7 @@ pub fn frame(app: *App, u: *Ui) void {
     var r = u.size;
     app.header(u, r.takeTop(u.px(64)));
     u.hline(r.x, r.right(), r.y, u.pal.line);
-    app.figures(u, r.takeTop(u.px(92)));
+    app.figures(u, r.takeTop(u.px(108)));
     app.tabs(u, r.takeTop(u.px(42)));
     u.hline(r.x, r.right(), r.y, u.pal.soft);
     app.notices(u, &r);
@@ -578,13 +603,21 @@ fn header(app: *App, u: *Ui, area: Rect) void {
         u.text(r.takeRight(u.measure(.small, "有未保存的修改")), "有未保存的修改", .small, p.proxy, .right);
     }
     _ = r.takeRight(u.px(16));
+    if (app.core == .running) {
+        const cfg = app.paths.config;
+        const cw = u.measure(.mono, cfg);
+        if (r.w - cw > u.px(600)) {
+            u.text(r.takeRight(cw), cfg, .mono, p.muted, .right);
+            _ = r.takeRight(u.px(16));
+        }
+    }
 
     // Status: a square that is filled while traffic is being intercepted.
     const s = u.px(8);
     const mark = r.takeLeft(s + u.px(10));
     const sq: Rect = .{ .x = mark.x, .y = r.y + @divTrunc(r.h - s, 2), .w = s, .h = s };
     const running = app.core == .running;
-    if (running) u.fill(sq, p.proxy) else u.frame(sq, p.muted);
+    if (running) u.fill(sq, if (p.dark) p.proxy else p.ink) else u.frame(sq, p.muted);
     const status = switch (app.core) {
         .running => "正在拦截",
         .starting, .connecting => "正在启动",
@@ -605,32 +638,45 @@ fn header(app: *App, u: *Ui, area: Rect) void {
 fn figures(app: *App, u: *Ui, area: Rect) void {
     const p = u.pal;
     var r = area.inset(side(u), u.px(16));
-    const labels = [_][]const u8{ "活动连接", "经代理", "直连", "已阻断", "流量" };
+    const labels = [_][]const u8{ "活动连接", "经代理", "直连", "已阻断", "吞吐" };
     var values: [5][]const u8 = .{ "—", "—", "—", "—", "—" };
+    var notes: [5][]const u8 = .{ "", "", "", "", "" };
     if (app.state) |*st| {
         const s = st.value;
-        var active: usize = 0;
+        var tcp: u64 = 0;
+        var udp: u64 = 0;
         for (s.flows) |f| {
-            if (f.end_ms == 0) active += 1;
+            if (f.end_ms != 0) continue;
+            if (f.udp) udp += 1 else tcp += 1;
         }
+        const all = s.totals.proxy + s.totals.direct + s.totals.block;
+        const unmatched: ?u64 = if (s.hits.len == app.doc.rules.items.len + 1) s.hits[s.hits.len - 1] else null;
         values = .{
-            app.count(u, active),
+            app.count(u, tcp + udp),
             app.count(u, s.totals.proxy),
             app.count(u, s.totals.direct),
             app.count(u, s.totals.block),
-            app.bytes(u, s.totals.sent + s.totals.received),
+            u.fmt("{s}/s", .{app.bytes(u, app.rate.down)}),
+        };
+        notes = .{
+            u.fmt("tcp {d} · udp {d}", .{ tcp, udp }),
+            if (all > 0) u.fmt("占 {d}%", .{(s.totals.proxy * 100 + all / 2) / all}) else "占 0%",
+            if (unmatched) |n| u.fmt("含未匹配 {s}", .{app.count(u, n)}) else "",
+            "本次运行",
+            u.fmt("↑ {s}/s", .{app.bytes(u, app.rate.up)}),
         };
     }
-    const colors = [_]ui.Color{ p.ink, p.proxy, p.direct, p.block, p.ink };
+    const colors = [_]ui.Color{ p.ink, p.proxy, p.ink, p.ink, p.ink };
     const w = @divTrunc(r.w, @as(i32, labels.len));
-    for (labels, values, colors, 0..) |name, value, color, i| {
+    for (labels, values, notes, colors, 0..) |name, value, note, color, i| {
         var cell = r.takeLeft(if (i + 1 == labels.len) r.w else w);
         if (i > 0) {
             u.vline(cell.x, cell.y, cell.bottom(), p.soft);
             cell = cell.inset(u.px(16), 0);
         }
         u.text(cell.takeTop(u.px(18)), name, .small, p.muted, .left);
-        u.text(cell, value, .figure, if (app.state == null) p.muted else color, .left);
+        u.text(cell.takeTop(u.px(38)), value, .figure, if (app.state == null) p.muted else color, .left);
+        u.text(cell, note, .mono, p.muted, .left);
     }
 }
 
@@ -724,11 +770,19 @@ fn contains(hay: []const u8, needle: []const u8) bool {
 
 fn flowsPage(app: *App, u: *Ui, area: Rect) void {
     const p = u.pal;
-    var r = area.inset(side(u), 0);
+    var r = area;
+    // Beside the connections, when there is room: the rules and proxies
+    // they went through.
+    if (area.w >= u.px(1100)) app.overview(u, r.takeRight(u.px(340)));
+    r = r.inset(side(u), 0);
     _ = r.takeTop(u.px(14));
 
     var bar = r.takeTop(u.px(32));
-    _ = app.field(u, "filter", bar.takeLeft(u.px(260)), &app.filter, .{ .placeholder = "筛选程序、主机或地址" });
+    _ = app.field(u, "filter", bar.takeLeft(u.px(280)), &app.filter, .{
+        .placeholder = "按进程、主机、端口筛选",
+        .boxed = false,
+        .search = true,
+    });
     _ = bar.takeLeft(u.px(12));
     const opts = [_][]const u8{ "全部", "代理", "直连", "阻断" };
     if (u.segmented(bar.takeLeft(u.segmentedWidth(&opts)), &opts, app.verdict_filter)) |i| app.verdict_filter = i;
@@ -746,7 +800,7 @@ fn flowsPage(app: *App, u: *Ui, area: Rect) void {
     // Columns: mark, program, destination, rule, route, traffic, time.
     const cols = Columns.layout(u, r.w);
     const head = r.takeTop(u.px(26));
-    const names = [_][]const u8{ "", "程序", "目标", "规则", "去向", "流量 ↑ / ↓", "时长" };
+    const names = [_][]const u8{ "", "进程", "目的地", "规则", "去向", "↑ / ↓", "时长" };
     for (names, 0..) |name, i| {
         u.text(cols.cell(head, i), name, .small, p.muted, if (i >= 5) .right else .left);
     }
@@ -829,6 +883,133 @@ fn flowsPage(app: *App, u: *Ui, area: Rect) void {
             u.text(time, app.duration(u, end - f.start_ms), .mono, p.muted, .right);
         }
     }
+}
+
+/// The rule chain and the proxies, at a glance, beside the connections.
+fn overview(app: *App, u: *Ui, area: Rect) void {
+    const p = u.pal;
+    u.fill(area, p.panel);
+    u.vline(area.x, area.y, area.bottom(), p.soft);
+    u.clip(area);
+    defer u.unclip();
+    var c = area.inset(u.px(22), 0);
+    _ = c.takeTop(u.px(16));
+
+    var head = c.takeTop(u.px(22));
+    const edit_w = u.measure(.small, "编辑") + u.px(12);
+    if (u.button(head.takeRight(edit_w), "编辑", .quiet)) app.page = .rules;
+    u.text(head, "规则（自上而下，首个命中生效）", .body_bold, p.ink, .left);
+    _ = c.takeTop(u.px(8));
+    u.hline(c.x, c.right(), c.y, p.soft);
+
+    const hits: []const u64 = if (app.state) |*st| st.value.hits else &.{};
+    const n = app.doc.rules.items.len;
+    const row_h = u.px(46);
+    for (app.doc.rules.items, 0..) |*rule, i| {
+        const what = if (rule.processes.len > 0) app.join(u, rule.processes) else "任何程序";
+        var name_buf: [16]u8 = undefined;
+        const action = if (!rule.enabled) "已停用" else switch (rule.action) {
+            .proxy => if (app.doc.target(rule)) |t| t.label(&name_buf) else "（没有代理）",
+            .direct => "直连",
+            .block => "阻断",
+        };
+        const color = if (!rule.enabled) p.muted else switch (rule.action) {
+            .proxy => p.proxy,
+            .direct => p.direct,
+            .block => p.block,
+        };
+        const detail = u.fmt("{s} · {s}", .{
+            if (rule.hosts.len > 0) app.join(u, rule.hosts) else "任意主机",
+            if (rule.ports.len > 0) app.join(u, rule.ports) else "任意端口",
+        });
+        const hit: ?u64 = if (i < hits.len) hits[i] else null;
+        if (app.overviewRow(u, c.takeTop(row_h), u.fmt("{d}", .{i + 1}), what, action, color, detail, hit)) {
+            app.page = .rules;
+            app.selectRule(i);
+        }
+        if (c.h <= 0) return;
+    }
+    const rest: ?u64 = if (hits.len == n + 1) hits[n] else null;
+    _ = app.overviewRow(u, c.takeTop(row_h), "·", "其余流量", "直连", p.direct, "没有规则命中", rest);
+
+    _ = c.takeTop(u.px(22));
+    u.text(c.takeTop(u.px(22)), "代理", .body_bold, p.ink, .left);
+    _ = c.takeTop(u.px(8));
+    u.hline(c.x, c.right(), c.y, p.soft);
+    if (app.doc.proxies.items.len == 0) {
+        _ = c.takeTop(u.px(10));
+        u.text(c.takeTop(u.px(20)), "还没有代理。", .small, p.muted, .left);
+        return;
+    }
+    const flows: []const State.Flow = if (app.state) |*st| st.value.flows else &.{};
+    for (app.doc.proxies.items, 0..) |*px, i| {
+        var buf: [16]u8 = undefined;
+        const name = px.label(&buf);
+        var load: u64 = 0;
+        for (flows) |f| {
+            if (f.end_ms == 0 and f.verdict == .proxy and std.mem.eql(u8, f.via, name)) load += 1;
+        }
+        const kind = switch (px.type) {
+            .socks5 => "SOCKS5",
+            .http => "HTTP",
+            .chain => "代理链",
+        };
+        const where = switch (px.type) {
+            .chain => blk: {
+                const d = app.describe(u, px);
+                break :blk if (std.mem.startsWith(u8, d, "链 · ")) d["链 · ".len..] else d;
+            },
+            else => u.fmt("{s}:{d}", .{ px.host, px.port }),
+        };
+        const udp = if (px.type == .socks5) "可走 UDP" else "仅 TCP";
+        const row = c.takeTop(row_h);
+        const hot = u.hovered(row);
+        if (hot) {
+            u.fill(row, p.hover);
+            u.cursor = .hand;
+        }
+        u.hline(row.x, row.right(), row.bottom() - 1, p.faint);
+        var rc = row.inset(0, u.px(5));
+        var top = rc.takeTop(u.px(20));
+        const load_text = if (app.state == null) "" else u.fmt("{d} 条", .{load});
+        u.text(top.takeRight(u.measure(.mono, load_text) + u.px(2)), load_text, .mono, p.muted, .right);
+        const name_w = @min(u.measure(.body_bold, name), top.w - u.px(80));
+        u.text(top.takeLeft(name_w), name, .body_bold, p.ink, .left);
+        _ = top.takeLeft(u.px(8));
+        u.text(top, kind, .small, p.muted, .left);
+        u.text(rc, u.fmt("{s} · {s}", .{ where, udp }), .mono, p.muted, .left);
+        if (u.clicked(row)) {
+            app.page = .proxies;
+            app.selectProxy(i);
+        }
+        if (c.h <= 0) return;
+    }
+}
+
+/// One line of the overview: number, what it matches, where it goes, then
+/// the detail and how often it matched. Returns whether it was clicked.
+fn overviewRow(app: *App, u: *Ui, row: Rect, n: []const u8, what: []const u8, action: []const u8, color: ui.Color, detail: []const u8, hits: ?u64) bool {
+    const p = u.pal;
+    const hot = u.hovered(row);
+    if (hot) {
+        u.fill(row, p.hover);
+        u.cursor = .hand;
+    }
+    u.hline(row.x, row.right(), row.bottom() - 1, p.faint);
+    var c = row.inset(0, u.px(5));
+    var top = c.takeTop(u.px(20));
+    u.text(top.takeLeft(u.px(22)), n, .mono, p.muted, .left);
+    const act_w = @min(u.measure(.body, action), u.px(120));
+    u.text(top.takeRight(act_w), action, .body, color, .right);
+    _ = top.takeRight(u.px(10));
+    u.text(top, what, .body, p.ink, .left);
+    var bottom = c;
+    _ = bottom.takeLeft(u.px(22));
+    const hit_text = if (hits) |h| app.count(u, h) else "";
+    u.text(bottom.takeRight(u.measure(.mono, hit_text) + u.px(2)), hit_text, .mono, p.muted, .right);
+    _ = bottom.takeRight(u.px(10));
+    u.text(bottom, detail, .mono, p.muted, .left);
+    return u.clicked(row);
 }
 
 const Columns = struct {
@@ -1151,7 +1332,7 @@ fn proxiesPage(app: *App, u: *Ui, area: Rect) void {
         u.text(c.takeLeft(u.px(64)), u.fmt("#{d}", .{px.id}), .index, if (selected) p.proxy else p.ink, .left);
         const used = app.doc.uses(px.id);
         const right = c.takeRight(u.px(150));
-        u.text(.{ .x = right.x, .y = right.y, .w = right.w, .h = u.px(20) }, if (used.rules > 0) u.fmt("{d} 条规则", .{used.rules}) else "未被使用", .small, p.muted, .right);
+        u.text(.{ .x = right.x, .y = right.y, .w = right.w, .h = u.px(20) }, if (used.rules > 0) u.fmt("{d} 条规则", .{used.rules}) else if (used.chains > 0) u.fmt("在 {d} 条代理链中", .{used.chains}) else "未被使用", .small, p.muted, .right);
         if (default != null and default.? == px) u.text(.{ .x = right.x, .y = right.y + u.px(20), .w = right.w, .h = u.px(18) }, "默认代理", .small, p.proxy, .right);
         var buf: [16]u8 = undefined;
         u.text(c.takeTop(u.px(22)), px.label(&buf), .body_bold, p.ink, .left);

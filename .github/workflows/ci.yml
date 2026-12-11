@@ -142,7 +142,7 @@ jobs:
       - name: Install X11, cairo and pango development files
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev xvfb x11-utils xdotool imagemagick fonts-noto-cjk
+          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev libfontconfig-dev xvfb x11-utils xdotool imagemagick fonts-noto-cjk
       - run: zig build check
       - run: zig build test-desktop-linux
       - run: zig build -Doptimize=ReleaseSafe -Dstrip --prefix bundle

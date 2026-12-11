@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const ui = @import("ui.zig");
 const App = @import("App.zig");
 const desktop_options = @import("desktop_options");
+const fonts = @import("fonts.zig");
 
 // ------------------------------------------------------------ the API used ---
 
@@ -231,7 +232,10 @@ extern fn pango_layout_set_ellipsize(l: *Layout, mode: c_int) void;
 extern fn pango_layout_set_alignment(l: *Layout, alignment: c_int) void;
 extern fn pango_layout_set_single_paragraph_mode(l: *Layout, on: c_int) void;
 extern fn pango_layout_get_pixel_size(l: *Layout, w: *c_int, h: *c_int) void;
-extern fn pango_font_description_from_string(s: [*:0]const u8) ?*FontDesc;
+extern fn pango_font_description_new() ?*FontDesc;
+extern fn pango_font_description_set_family(d: *FontDesc, family: [*:0]const u8) void;
+extern fn pango_layout_get_baseline(l: *Layout) c_int;
+extern fn FcConfigAppFontAddFile(config: ?*anyopaque, file: [*:0]const u8) c_int;
 extern fn pango_font_description_set_absolute_size(d: *FontDesc, size: f64) void;
 extern fn pango_font_description_set_weight(d: *FontDesc, weight: c_int) void;
 extern fn pango_font_description_free(d: *FontDesc) void;
@@ -353,20 +357,32 @@ fn tailOf(text: []const u8, out: []u8) []const u8 {
 
 // ----------------------------------------------------------------- fonts ---
 
-const sans = "Noto Sans CJK SC,Source Han Sans SC,WenQuanYi Micro Hei,Noto Sans,DejaVu Sans,sans-serif";
-const mono = "JetBrains Mono,Cascadia Mono,DejaVu Sans Mono,Noto Sans Mono CJK SC,monospace";
+/// What fills in for the built-in fonts, which have no Chinese.
+const sans_fallback = "Noto Sans CJK SC,Source Han Sans SC,WenQuanYi Micro Hei,Noto Sans,DejaVu Sans,sans-serif";
+const mono_fallback = "Noto Sans Mono CJK SC,Noto Sans CJK SC,DejaVu Sans Mono,monospace";
 
-fn fontSpec(f: ui.Font) struct { face: [*:0]const u8, size: f32, weight: c_int } {
-    return switch (f) {
-        .body => .{ .face = sans, .size = 13, .weight = 400 },
-        .body_bold => .{ .face = sans, .size = 13, .weight = 700 },
-        .small => .{ .face = sans, .size = 12, .weight = 400 },
-        .mono => .{ .face = mono, .size = 12.5, .weight = 400 },
-        .mono_bold => .{ .face = mono, .size = 14, .weight = 700 },
-        .figure => .{ .face = mono, .size = 28, .weight = 400 },
-        .index => .{ .face = mono, .size = 21, .weight = 400 },
-        .title => .{ .face = sans, .size = 17, .weight = 700 },
-    };
+/// The families to ask Pango for, built-in first. Kept as a list rather
+/// than parsed from a string: "Zigproxy Sans 400" would read as size 400.
+const families = blk: {
+    var out: [fonts.files.len][:0]const u8 = undefined;
+    for (fonts.files, 0..) |f, i| {
+        const face: fonts.Face = @fromBackingInt(@intCast(i));
+        out[i] = std.fmt.comptimePrint("{s},{s}", .{ f.family, if (face.mono()) mono_fallback else sans_fallback });
+    }
+    break :blk out;
+};
+
+/// Makes the built-in fonts known to fontconfig: written once into the
+/// app's own directory, then added for this process only.
+fn addFonts(gpa: Allocator, io: Io, dir: []const u8) void {
+    var path_buf: [600]u8 = undefined;
+    const sub = std.fmt.bufPrint(&path_buf, "{s}/fonts", .{dir}) catch return;
+    makePath(gpa, sub, 0o700);
+    for (fonts.files) |f| {
+        const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/fonts/{s}", .{ dir, f.name }, 0) catch continue;
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = f.data }) catch continue;
+        _ = FcConfigAppFontAddFile(null, path.ptr);
+    }
 }
 
 // ---------------------------------------------------------------- window ---
@@ -383,7 +399,9 @@ const Win = struct {
     width: i32 = 0,
     height: i32 = 0,
     scale: f32 = 1,
-    fonts: [ui.font_count]?*FontDesc = @splat(null),
+    /// Light, then dark.
+    fonts: [2][ui.font_count]?*FontDesc = @splat(@splat(null)),
+    sizes: [2][ui.font_count]i32 = @splat(@splat(13)),
     /// For measuring text outside a paint.
     measure_surface: ?*Surface = null,
     measure_cr: ?*Cairo = null,
@@ -405,22 +423,34 @@ const Win = struct {
     fn setScale(w: *Win, dpi: f32) void {
         w.scale = dpi / 96.0;
         w.u.scale = w.scale;
-        for (&w.fonts, 0..) |*f, i| {
-            if (f.*) |old| pango_font_description_free(old);
-            const spec = fontSpec(@fromBackingInt(@intCast(i)));
-            f.* = pango_font_description_from_string(spec.face);
-            if (f.*) |d| {
-                pango_font_description_set_absolute_size(d, @round(spec.size * w.scale) * PANGO_SCALE);
-                pango_font_description_set_weight(d, spec.weight);
+        for (&w.fonts, &w.sizes, 0..) |*look, *sizes, dark| {
+            for (look, sizes, 0..) |*f, *size, i| {
+                if (f.*) |old| pango_font_description_free(old);
+                const spec = fonts.spec(@fromBackingInt(@intCast(i)), dark == 1);
+                size.* = @intFromFloat(@round(spec.size * w.scale));
+                f.* = pango_font_description_new();
+                if (f.*) |d| {
+                    pango_font_description_set_family(d, families[@backingInt(spec.face)].ptr);
+                    pango_font_description_set_absolute_size(d, @as(f64, @floatFromInt(size.*)) * PANGO_SCALE);
+                    pango_font_description_set_weight(d, spec.face.weight());
+                }
             }
         }
+    }
+
+    fn fontFor(w: *const Win, font: ui.Font) ?*FontDesc {
+        return w.fonts[@intFromBool(w.u.pal.dark)][@backingInt(font)];
+    }
+
+    fn sizeOf(w: *const Win, font: ui.Font) i32 {
+        return w.sizes[@intFromBool(w.u.pal.dark)][@backingInt(font)];
     }
 
     fn measure(ctx: *anyopaque, font: ui.Font, s: []const u8) i32 {
         const w: *Win = @ptrCast(@alignCast(ctx));
         if (s.len == 0) return 0;
         const l = w.measure_layout orelse return @intCast(s.len * 7);
-        pango_layout_set_font_description(l, w.fonts[@backingInt(font)]);
+        pango_layout_set_font_description(l, w.fontFor(font));
         pango_layout_set_width(l, -1);
         pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_NONE);
         pango_layout_set_text(l, s.ptr, @intCast(s.len));
@@ -542,7 +572,7 @@ const Win = struct {
 
     fn drawText(w: *Win, cr: *Cairo, layout: *Layout, t: @FieldType(ui.Cmd, "text")) void {
         if (t.text.len == 0 or t.r.w <= 0) return;
-        pango_layout_set_font_description(layout, w.fonts[@backingInt(t.font)]);
+        pango_layout_set_font_description(layout, w.fontFor(t.font));
         pango_layout_set_text(layout, t.text.ptr, @intCast(t.text.len));
         pango_layout_set_width(layout, t.r.w * PANGO_SCALE);
         pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -555,7 +585,9 @@ const Win = struct {
         var th: c_int = 0;
         pango_layout_get_pixel_size(layout, &tw, &th);
         source(cr, t.color);
-        const y = t.r.y + @divTrunc(t.r.h - th, 2);
+        // Line up baselines, not boxes: two fonts on one row then agree.
+        const base = fonts.baseline(t.r.y, t.r.h, w.sizeOf(t.font));
+        const y = base - @divTrunc(pango_layout_get_baseline(layout), PANGO_SCALE);
         cairo_move_to(cr, @floatFromInt(t.r.x), @floatFromInt(y));
         pango_cairo_show_layout(cr, layout);
         if (t.strike) {
@@ -565,7 +597,8 @@ const Win = struct {
                 .center => t.r.x + @divTrunc(t.r.w - sw, 2),
                 .right => t.r.right() - sw,
             };
-            fill(cr, .{ .x = x0, .y = t.r.y + @divTrunc(t.r.h, 2) + 1, .w = sw, .h = @max(1, w.u.px(1)) }, t.color);
+            const mid = base - @divTrunc(w.sizeOf(t.font) * 30, 100);
+            fill(cr, .{ .x = x0, .y = mid, .w = sw, .h = @max(1, w.u.px(1)) }, t.color);
         }
     }
 
@@ -851,6 +884,7 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
     makePath(gpa, state_dir, 0o700);
     // The control token lives here: no one else may look in.
     _ = libc.chmod(try zdup(arena, state_dir), 0o700);
+    addFonts(gpa, io, state_dir);
 
     var self: [4096]u8 = undefined;
     const n = libc.readlink("/proc/self/exe", &self, self.len);
@@ -881,7 +915,7 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
     }
     w.u = .init(gpa, .{ .ctx = &w, .width = Win.measure });
     defer w.u.deinit();
-    defer for (w.fonts) |f| if (f) |d| pango_font_description_free(d);
+    defer for (w.fonts) |look| for (look) |f| if (f) |d| pango_font_description_free(d);
     w.setScale(resourceDpi(if (XResourceManagerString(dpy)) |r| std.mem.span(r) else ""));
 
     w.app = try App.init(gpa, io, w.launcher.host(), .{
