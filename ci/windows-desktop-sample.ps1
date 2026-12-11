@@ -24,6 +24,17 @@ public static class Win {
 # Per-monitor aware, so sizes are the window's real pixels.
 [void][Win]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))
 
+# Hosted runners start at 1024x768, smaller than the app's window; the
+# side panel needs about 1100 px. Ask for more room where Windows allows it.
+try {
+  Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop
+} catch {
+  Write-Host "Could not change the display resolution: $($_.Exception.Message)"
+}
+Add-Type -AssemblyName System.Windows.Forms
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+Write-Host "Screen: $($screen.Width)x$($screen.Height)"
+
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
@@ -91,11 +102,13 @@ try {
       $file = Join-Path $OutDir "windows-$look-connections-dpi$dpi.png"
       $bitmap.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
       $bitmap.Dispose()
-      $line = "${look}: DPI $dpi ($([math]::Round($dpi / 96 * 100))%), client ${w}x${h}, saved $(Split-Path -Leaf $file)"
+      $line = "${look}: DPI $dpi ($([math]::Round($dpi / 96 * 100))%), client ${w}x${h} on a $($screen.Width)x$($screen.Height) screen, saved $(Split-Path -Leaf $file)"
       Write-Host $line
       $report += $line
-      [void]$app.CloseMainWindow()
-      if (-not $app.WaitForExit(10000)) { throw 'The app did not close in 10 seconds.' }
+      # Connected to a running core, closing asks whether to stop it; this
+      # is only for pictures, so end the app instead.
+      Stop-Process -Id $app.Id -Force
+      [void]$app.WaitForExit(10000)
     } finally {
       if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
       $app.Dispose()
