@@ -5,6 +5,7 @@ const Io = std.Io;
 const net = Io.net;
 const core = @import("core");
 const proto = @import("proto");
+const timing = @import("timing.zig");
 
 const Config = core.Config;
 const pattern = core.pattern;
@@ -29,7 +30,13 @@ pub const Error = error{ Blocked, InvalidProxyHost, ConcurrencyUnavailable } ||
 
 /// `dial`, given up on after `timeout`.
 pub fn dialWithin(io: Io, timeout: Io.Duration, verdict: Config.Verdict, flow: core.rule.Flow, buffer: []u8) Error!Upstream {
-    return within(io, timeout, Upstream, dial, .{ io, verdict, flow, buffer }, Upstream.close);
+    return within(io, timeout, Upstream, timedDial, .{ io, verdict, flow, buffer }, Upstream.close);
+}
+
+fn timedDial(io: Io, verdict: Config.Verdict, flow: core.rule.Flow, buffer: []u8) Error!Upstream {
+    const start = timing.now(io);
+    defer timing.since(io, .dial_connect, start);
+    return dial(io, verdict, flow, buffer);
 }
 
 /// Runs `f(args)` against a timer. The whole attempt (resolving,

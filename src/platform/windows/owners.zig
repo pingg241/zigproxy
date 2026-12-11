@@ -30,6 +30,16 @@ pub const Table = struct {
         return null;
     }
 
+    /// Marks in `peers` the remote port of every TCP connection on local
+    /// `port`, in any state but listening: TIME_WAIT included.
+    pub fn peersOf(t: *Table, port: u16, peers: *std.StaticBitSet(1 << 16)) void {
+        inline for (.{ Row4, Row6 }) |Row| if (t.fetch(Row)) |rows| {
+            for (rows) |r| {
+                if (r.state != state_listen and r.local.portNumber() == port) peers.set(r.remote.portNumber());
+            }
+        };
+    }
+
     /// Whether `owner` listens on TCP `port`; null if the table cannot be read.
     pub fn listening(t: *Table, owner: u32, port: u16) ?bool {
         var read = false;

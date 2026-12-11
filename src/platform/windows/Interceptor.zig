@@ -16,11 +16,13 @@ const WinDivert = @import("WinDivert.zig");
 const Reflector = @import("Reflector.zig");
 const Nat = @import("Nat.zig");
 const owners = @import("owners.zig");
+const Connects = @import("Connects.zig");
 const firewall = @import("firewall.zig");
 const udp = @import("udp.zig");
 const Options = @import("../root.zig").Options;
 
 const log = std.log.scoped(.windows);
+const timing = engine.timing;
 
 /// Reflected connections reach the relay at the address the application
 /// used; the packet filter keeps everyone else out.
@@ -35,6 +37,10 @@ pub const UdpRelay = engine.UdpRelay(UdpRoute);
 
 divert: WinDivert.Handle,
 dns: ?WinDivert.Handle,
+/// Reports each TCP `connect()` with the process making it, for `connects`.
+sockets: ?WinDivert.Handle,
+/// Who opened the latest connections, learned from `sockets`.
+connects: *Connects,
 /// Guards `reflector` and `table` between the packet loop and the relay.
 mutex: Io.Mutex = .init,
 reflector: Reflector,
@@ -51,6 +57,8 @@ self_pid: u32,
 buffers: *[3][WinDivert.mtu_max]u8,
 /// Set when packets can no longer be moved.
 failed: Io.Event = .unset,
+/// The packet loop's, for timing what `owner` does.
+io: Io = undefined,
 
 pub const InitError = WinDivert.LoadError || WinDivert.OpenError || std.mem.Allocator.Error;
 pub const RunError = error{InterceptionFailed} || Io.Cancelable;
@@ -61,6 +69,15 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
     errdefer gpa.destroy(buffers);
     var nat: Nat = try .init(gpa, .{});
     errdefer nat.deinit(gpa);
+    var table: owners.Table = .{ .gpa = gpa };
+    errdefer table.deinit();
+    {
+        // A relay of an earlier run may have left its sockets in TIME_WAIT.
+        var used: Nat.Ports = .empty;
+        table.peersOf(options.relay_port, &used);
+        nat.holdFirst(Io.Clock.awake.now(io).toSeconds(), &used);
+        if (used.count() > 0) log.info("holding {d} relay-side ports an earlier run may still be using", .{used.count()});
+    }
 
     // Before the filter: until `run` moves packets, everything it takes waits.
     firewall.sweep(gpa, io);
@@ -73,11 +90,20 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
         log.warn("not learning host names from DNS: {t}", .{err});
         break :dns null;
     };
+    const connects = try gpa.create(Connects);
+    errdefer gpa.destroy(connects);
+    connects.* = .{};
+    const sockets = lib.open("tcp and event == CONNECT", .socket, 0, .{ .sniff = true, .recv_only = true }) catch |err| sockets: {
+        log.warn("finding who opens each connection the slow way: {t}", .{err});
+        break :sockets null;
+    };
     return .{
         .divert = divert,
         .dns = dns,
+        .sockets = sockets,
+        .connects = connects,
         .reflector = .{ .nat = nat, .relay_port = options.relay_port, .relay_v6 = options.relay_v6 },
-        .table = .{ .gpa = gpa },
+        .table = table,
         .loopback = .init(options.loopback),
         .scope = options.scope,
         .self_pid = std.os.windows.GetCurrentProcessId(),
@@ -89,6 +115,8 @@ pub fn init(io: Io, options: Options) InitError!Interceptor {
 pub fn deinit(it: *Interceptor, _: Io) void {
     it.divert.close();
     if (it.dns) |d| d.close();
+    if (it.sockets) |s| s.close();
+    gpa.destroy(it.connects);
     it.reflector.nat.deinit(gpa);
     it.table.deinit();
     it.udp_owners.deinit(gpa);
@@ -111,6 +139,7 @@ pub fn run(it: *Interceptor, io: Io, e: *engine.Engine, datagrams: *UdpRelay) Ru
     defer {
         it.divert.shutdown();
         if (it.dns) |d| d.shutdown();
+        if (it.sockets) |s| s.shutdown();
     }
     loops.concurrent(io, divertLoop, .{ it, io, datagrams }) catch {
         log.err("cannot move packets: no concurrency", .{});
@@ -118,6 +147,8 @@ pub fn run(it: *Interceptor, io: Io, e: *engine.Engine, datagrams: *UdpRelay) Ru
     };
     if (it.dns) |d| loops.concurrent(io, sniffLoop, .{ d, &it.buffers[1], e }) catch
         log.warn("not learning host names: no concurrency", .{});
+    if (it.sockets) |s| loops.concurrent(io, connectLoop, .{ s, io, it.connects }) catch
+        log.warn("finding who opens each connection the slow way: no concurrency", .{});
     // Only with packets moving, and the filter keeping out what was not
     // reflected, is the relay opened in the firewall; it is closed again
     // before they stop. Neither is cut short by cancelation, so a rule is
@@ -137,6 +168,7 @@ fn shielded(io: Io, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"
 }
 
 fn divertLoop(it: *Interceptor, io: Io, datagrams: *UdpRelay) void {
+    it.io = io;
     var reset: [60]u8 = undefined;
     while (true) {
         var addr: WinDivert.Address = undefined;
@@ -158,8 +190,13 @@ fn divertLoop(it: *Interceptor, io: Io, datagrams: *UdpRelay) void {
             continue;
         }
         const verdict = verdict: {
+            const waiting = timing.now(io);
             it.mutex.lockUncancelable(io);
             defer it.mutex.unlock(io);
+            const deciding = timing.now(io);
+            timing.record(.divert_lock, deciding -| waiting);
+            const flags = p.tcpFlags();
+            defer timing.since(io, if (flags.syn and !flags.ack) .divert_syn else .divert_other, deciding);
             break :verdict it.reflector.divert(now, p, seen, it.loopback.load(.monotonic), it);
         };
         switch (verdict) {
@@ -260,13 +297,66 @@ fn send(it: *Interceptor, bytes: []const u8, addr: *const WinDivert.Address) voi
 
 /// For `Reflector`: who opened a new connection.
 pub fn owner(it: *Interceptor, key: Nat.Key) Reflector.Owner {
-    const pid = it.table.pid(key.app, key.dst) orelse return .unknown;
+    const pid = it.ownerPid(key) orelse return .unknown;
     var buf: [1024]u8 = undefined;
+    const naming = timing.now(it.io);
     const exe = if (it.scope != null) owners.exePath(pid, &buf) else "";
+    timing.since(it.io, .owner_exe, naming);
     const judged = Reflector.judge(pid, it.self_pid, it.scope, exe);
     if (judged == .excluded and judged.excluded == .unnamed)
         log.info("process {d} not intercepted: its executable cannot be read", .{pid});
     return judged;
+}
+
+/// For `Reflector`: counts what it noticed.
+pub fn note(_: *Interceptor, n: Reflector.Note) void {
+    timing.count(switch (n) {
+        .syn_again => .syn_again,
+        .relay_untracked => .relay_untracked,
+        .rst_app => .rst_app,
+        .rst_relay => .rst_relay,
+    });
+}
+
+/// How long a SYN waits for its `connect()` to be reported before the TCP
+/// table is read instead. The two come by different handles, so the SYN
+/// can arrive first; reading the table takes far longer than this.
+const connect_wait_ns = std.time.ns_per_ms;
+
+fn ownerPid(it: *Interceptor, key: Nat.Key) ?u32 {
+    const io = it.io;
+    if (it.sockets != null) {
+        const start = timing.now(io);
+        if (it.connects.take(io, key.app, key.dst, start)) |pid| {
+            timing.since(io, .owner_event, start);
+            return pid;
+        }
+        while (timing.now(io) -| start < connect_wait_ns) {
+            std.atomic.spinLoopHint();
+            if (it.connects.take(io, key.app, key.dst, timing.now(io))) |pid| {
+                timing.since(io, .owner_wait, start);
+                return pid;
+            }
+        }
+    }
+    const reading = timing.now(io);
+    defer timing.since(io, .owner_table, reading);
+    return it.table.pid(key.app, key.dst);
+}
+
+/// Learns who opens each TCP connection as it is opened.
+fn connectLoop(sockets: WinDivert.Handle, io: Io, connects: *Connects) void {
+    // The socket layer carries no packet.
+    var buf: [64]u8 = undefined;
+    while (true) {
+        var addr: WinDivert.Address = undefined;
+        _ = sockets.recv(&buf, &addr) catch |err| switch (err) {
+            error.Shutdown => return,
+            error.Unexpected => return log.warn("finding who opens each connection the slow way: WinDivert failed", .{}),
+        };
+        const s = addr.data.socket;
+        connects.learn(io, Connects.endpoint(s.local_addr, s.local_port), Connects.endpoint(s.remote_addr, s.remote_port), s.process_id, timing.now(io));
+    }
 }
 
 fn sniffLoop(dns: WinDivert.Handle, buf: []u8, e: *engine.Engine) void {

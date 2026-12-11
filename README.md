@@ -106,6 +106,7 @@ own address are refused, so web pages cannot drive it.
 | `POST /api/check` | validates a configuration without applying it |
 | `PUT /api/config` | validates, writes the file, reloads |
 | `POST /api/reload`, `POST /api/stop` | as `SIGHUP` and `SIGTERM` |
+| `GET /api/timing`, `POST /api/timing/reset` | how long each stage of setting up a connection took, and how many connections the relay carries (for diagnosing; see `src/engine/timing.zig`) |
 
 On Windows, put `WinDivert.dll` and `WinDivert64.sys` from
 [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases) next to

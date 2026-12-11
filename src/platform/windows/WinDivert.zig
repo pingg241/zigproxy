@@ -47,6 +47,19 @@ pub const Address = extern struct {
     _reserved: u32,
     data: extern union {
         network: extern struct { if_idx: u32, sub_if_idx: u32 },
+        /// WINDIVERT_DATA_SOCKET: addresses as four host-order words, the
+        /// least significant first, IPv4 mapped into IPv6; ports in host
+        /// order.
+        socket: extern struct {
+            endpoint_id: u64,
+            parent_endpoint_id: u64,
+            process_id: u32,
+            local_addr: [4]u32,
+            remote_addr: [4]u32,
+            local_port: u16,
+            remote_port: u16,
+            protocol: u8,
+        },
         raw: [64]u8,
     },
 
