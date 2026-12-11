@@ -365,7 +365,8 @@ pub fn splice(io: Io, a: net.Stream, b: net.Stream) void {
 }
 
 fn copy(io: Io, from: net.Stream, to: net.Stream) void {
-    var buf: [4096]u8 = undefined;
+    // Large enough not to be what limits the benchmarks.
+    var buf: [64 * 1024]u8 = undefined;
     var w = to.writer(io, &.{});
     while (true) {
         var data: [1][]u8 = .{&buf};

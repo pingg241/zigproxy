@@ -155,6 +155,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "dns-sniffer", .root = "src/platform/linux/dns_sniffer.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .linux },
         .{ .name = "nat", .root = "src/platform/windows/Nat.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "reflector", .root = "src/platform/windows/Reflector.zig", .imports = &.{.{ .name = "core", .module = core }} },
+        .{ .name = "connects", .root = "src/platform/windows/Connects.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "owners", .root = "src/platform/windows/owners.zig", .imports = &.{.{ .name = "core", .module = core }}, .os = .windows },
         .{ .name = "firewall", .root = "src/platform/windows/firewall.zig", .imports = &.{.{ .name = "core", .module = core }} },
         .{ .name = "datagrams", .root = "src/platform/windows/udp.zig", .imports = &.{.{ .name = "core", .module = core }} },
@@ -222,6 +223,41 @@ pub fn build(b: *std.Build) void {
             b.getInstallStep().dependOn(&b.addInstallFile(b.path("dist/linux/zigproxy.desktop"), "share/applications/zigproxy.desktop").step);
         }
     }
+
+    // Benchmarks: the real program, intercepting a client process that
+    // runs workloads against servers in the benchmark (see src/bench).
+    const bench_client = b.addExecutable(.{ .name = "zigproxy-bench-client", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bench/client.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const bench_options = b.addOptions();
+    if (is_windows and windivert != null) {
+        // zigproxy loads WinDivert from its own directory, and picks the
+        // client by its executable name.
+        const files = b.addWriteFiles();
+        bench_options.addOptionPath("program", files.addCopyFile(exe.getEmittedBin(), "zigproxy.exe"));
+        for (windivert_files) |name| _ = files.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ windivert.?, name }) }, name);
+        bench_options.addOptionPath("client", files.addCopyFile(bench_client.getEmittedBin(), "zigproxy-bench-client.exe"));
+    } else {
+        bench_options.addOptionPath("program", exe.getEmittedBin());
+        bench_options.addOptionPath("client", bench_client.getEmittedBin());
+    }
+    const bench = b.addExecutable(.{ .name = "zigproxy-bench", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bench/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mock", .module = mock },
+            .{ .name = "bench", .module = bench_options.createModule() },
+        },
+    }) });
+    const bench_run = b.addRunArtifact(bench);
+    if (b.option(bool, "bench-quick", "Benchmark with smaller transfers and fewer connections") orelse false) bench_run.addArg("--quick");
+    if (b.option(u32, "bench-reps", "Runs of each benchmark workload (default 3)")) |n| bench_run.addArgs(&.{ "--reps", b.fmt("{d}", .{n}) });
+    b.step("bench", "Measure throughput, latency and zigproxy's CPU and memory (needs root or administrator)").dependOn(&bench_run.step);
+    check.dependOn(&bench.step);
+    check.dependOn(&bench_client.step);
 }
 
 const zon_version = @import("build.zig.zon").version;

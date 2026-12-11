@@ -118,6 +118,7 @@ own address are refused, so web pages cannot drive it.
 | `POST /api/check` | validates a configuration without applying it |
 | `PUT /api/config` | validates, writes the file, reloads |
 | `POST /api/reload`, `POST /api/stop` | as `SIGHUP` and `SIGTERM` |
+| `GET /api/timing`, `POST /api/timing/reset` | how long each stage of setting up a connection took, and how many connections the relay carries (for diagnosing; see `src/engine/timing.zig`) |
 
 On Windows, put `WinDivert.dll` and `WinDivert64.sys` from
 [WinDivert 2.2.2](https://github.com/basil00/WinDivert/releases) next to
@@ -214,6 +215,97 @@ zig build -Dtarget=x86_64-windows -Dwindivert=<dir with WinDivert.dll>  # also z
 
 The end-to-end suite intercepts for real and needs root or administrator;
 it skips without, unless built with `-De2e-required`.
+
+## Performance
+
+`zig build bench` measures throughput, latency and zigproxy's own CPU and
+memory. Each test runs in four setups: the client talking to the server
+directly, the client using a SOCKS5 proxy itself, and the client
+intercepted by zigproxy under a `direct` rule and under a `proxy` rule
+that goes to the same SOCKS5 proxy. The servers and the proxy run inside
+the benchmark, on loopback, so the numbers show the cost of the relay and
+the redirect, not of a network. The setups take turns, one round each per
+repetition, after one smaller uncounted run of each test. Each figure is
+the median of the rounds that succeeded, out of three; rounds that failed
+are counted apart, so a figure says how fast things went when they
+worked, not how often they did. The report lists every round, and the
+client says where and why a connection failed.
+
+```sh
+sudo zig build bench -Doptimize=ReleaseSafe                       # Linux, as root
+zig build bench -Doptimize=ReleaseSafe -Dwindivert=<dir>          # Windows, as administrator
+zig build bench -Doptimize=ReleaseSafe -Dbench-quick -Dbench-reps=1   # a smaller, faster run
+```
+
+The **Benchmark** workflow runs it on GitHub's runners (4 vCPUs, shared
+virtual machines) for every push to a `perf/` branch and on demand; the
+report is in the job summary. It is not a gate for merging: the same
+commit can measure quite differently from one runner to the next (on
+Windows, 37 to 107 MiB/s for one upload through zigproxy), so compare
+columns within one run, and compare two commits by running both on the
+same machine. These are from one run of commit d50b6ca.
+
+**Linux** (Intel Xeon 6975P-C, kernel 7.0):
+
+| | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |
+|---|---:|---:|---:|---:|
+| TCP upload, 1 connection (MiB/s) | 6366 | 3418 | 2919 | 2608 |
+| TCP download, 1 connection (MiB/s) | 6374 | 3908 | 3492 | 2915 |
+| TCP upload, 8 connections (MiB/s) | 14747 | 7059 | 6471 | 4344 |
+| New connections per second | 19321 | 6516 | 6111 | 3754 |
+| Connect + first byte, p50 / p99 (µs) | 41 / 64 | 132 / 186 | 148 / 201 | 251 / 320 |
+| Round trip on an open connection, p50 (µs) | 10 | 14 | 15 | 72 |
+| UDP round trip, p50 (µs) | 8 | | 66 | 78 |
+| UDP flood: delivered (MiB/s), lost | 600, 0% | | 270, 43% | 163, 68% |
+
+No run failed. zigproxy itself used 0.3 to 0.35 s of CPU per GiB relayed
+and about 0.18 s per 1000 connections. It held 1000 open connections at
+once, at about 860 KiB of memory and 3 threads each, and used 5 MiB when
+idle.
+
+**Windows** (Windows Server 2025, Intel Xeon Platinum 8573C):
+
+| | direct | SOCKS5 in app | zigproxy direct | zigproxy SOCKS5 |
+|---|---:|---:|---:|---:|
+| TCP upload, 1 connection (MiB/s) | 4611 | 1511 | 181 | 146 |
+| TCP download, 1 connection (MiB/s) | 3807 | 1387 | 275 | 192 |
+| TCP upload, 8 connections (MiB/s) | 7536 | 2664 | 238 | 176 |
+| New connections per second | 4352 | 1935 | 724 | 440 |
+| Connect + first byte, p50 / p99 (µs) | 181 / 295 | 455 / 775 | 1280 / 1915 | 2176 / 2676 |
+| Round trip on an open connection, p50 (µs) | 38 | 87 | 284 | 423 |
+| UDP round trip, p50 (µs) | 27 | | 174 | 290 |
+| UDP flood: delivered (MiB/s), lost | 357, 6% | | 13, 83% | 7, 91% |
+
+No run failed. zigproxy itself used 4.3 to 6.3 s of CPU per GiB and 1.6
+to 2.4 s per 1000 connections. It held 1000 open connections at once
+with none dropped, at about 190 KiB each, and used 18 MiB when idle.
+
+What this shows:
+
+- On Linux, an intercepted program gets about what it would get by using a
+  SOCKS5 proxy itself. The cost is the relay's extra copy through user
+  space; the eBPF redirect adds little.
+- On Windows, a new connection through zigproxy takes about 1.3 ms
+  (`direct`) to 2.2 ms (SOCKS5). An earlier run, on a different runner
+  (AMD EPYC), measured about 20 ms; zigproxy's own timing then showed it
+  spent most of that reading the system's TCP table twice to learn which
+  program opened the connection, and zigproxy now learns that from
+  WinDivert's connect() reports instead. The two runs are separate
+  observations on different machines, not a measured speed-up. The same
+  timing, at `GET /api/timing` on the control interface, shows what is
+  left: about 45 µs per connection to read the program's path, and the
+  time to connect onward.
+- On Windows, bulk transfers through zigproxy still get only 3% to 7% of
+  direct under the `direct` rule and 2% to 5% through SOCKS5, depending
+  on the test. Every packet goes through WinDivert to user space and
+  back; that path is the next thing to measure.
+- On Windows, zigproxy now starts each thread with 256 KiB of committed
+  stack instead of 16 MiB, so it is no longer limited to about 500 held
+  connections. It also keeps clear, for two minutes after it starts, the
+  relay-side ports that an earlier run left in TIME_WAIT, so the first
+  connections after a quick restart no longer time out.
+- UDP floods lose many datagrams through the relay on both systems; UDP
+  round trips at a normal pace lost none.
 
 ## Releases
 

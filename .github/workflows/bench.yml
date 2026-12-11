@@ -1,0 +1,70 @@
+name: Benchmark
+
+# Throughput, latency and zigproxy's own CPU and memory, on GitHub's
+# runners (shared virtual machines: compare columns within one run, not
+# numbers across runs). The report is in the job summary.
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: Smaller transfers and fewer connections
+        type: boolean
+        default: false
+  push:
+    branches: ['perf/**']
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+  WINDIVERT_VERSION: 2.2.2
+  WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
+
+jobs:
+  bench:
+    name: bench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Fetch WinDivert
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'windivert.zip'
+          $version = $env:WINDIVERT_VERSION
+          $url = "https://github.com/basil00/WinDivert/releases/download/v$version/WinDivert-$version-A.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($digest -ne $env:WINDIVERT_SHA256) { throw 'WinDivert SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $driver = Join-Path $env:RUNNER_TEMP "WinDivert-$version-A/x64"
+          "WINDIVERT_ARG=-Dwindivert=$driver" >> $env:GITHUB_ENV
+      - name: Machine
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; free -m | head -2;
+          else powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Format-List; (Get-CimInstance Win32_OperatingSystem).Caption"; fi
+      - name: Build
+        shell: bash
+        run: zig build check -Doptimize=ReleaseSafe -Ddesktop=false ${WINDIVERT_ARG:-}
+      - name: Benchmark
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then as_root=(sudo -E env "PATH=$PATH"); fi
+          "${as_root[@]}" zig build bench -Doptimize=ReleaseSafe -Ddesktop=false -Dbench-quick=${{ inputs.quick == true }} ${WINDIVERT_ARG:-} | tee bench.md
+          { echo "Commit \`${GITHUB_SHA::7}\` on the ${ImageOS:-unknown} runner image ${ImageVersion:-}."; echo; cat bench.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Unload WinDivert
+        if: always() && runner.os == 'Windows'
+        run: sc.exe stop WinDivert; exit 0
+      - name: Own caches again
+        if: always() && runner.os == 'Linux'
+        run: sudo chown -R "$(id -u):$(id -g)" .zig-cache "$HOME/.cache/zig" || true

@@ -13,6 +13,7 @@ const Engine = @import("Engine.zig");
 const Monitor = @import("Monitor.zig");
 const dial = @import("dial.zig");
 const stream = @import("stream.zig");
+const timing = @import("timing.zig");
 const proto_head_max = @import("proto").http.max_head_line;
 
 const pattern = core.pattern;
@@ -98,17 +99,25 @@ fn acceptLoop(relay: *Relay, io: Io, server: *net.Server, connections: *Io.Group
                 continue;
             },
         };
-        connections.concurrent(io, serve, .{ relay, io, app }) catch {
-            log.warn("too busy, dropping a connection", .{});
+        const accepted = timing.now(io);
+        connections.concurrent(io, serve, .{ relay, io, app, accepted }) catch {
+            timing.drop();
+            log.warn("too busy, dropping a connection from port {d}", .{app.socket.address.getPort()});
             app.close(io);
         };
     }
 }
 
-fn serve(relay: *Relay, io: Io, app: net.Stream) void {
+fn serve(relay: *Relay, io: Io, app: net.Stream, accepted: u64) void {
+    timing.since(io, .relay_start, accepted);
+    timing.opened();
+    defer timing.closed();
     defer app.close(io);
     var exe_buf: [1024]u8 = undefined;
-    const origin = relay.origins.lookup(io, app.socket.address, &exe_buf) orelse {
+    const looking = timing.now(io);
+    const found = relay.origins.lookup(io, app.socket.address, &exe_buf);
+    timing.since(io, .relay_lookup, looking);
+    const origin = found orelse {
         log.warn("{f}: no original destination", .{app.socket.address});
         return;
     };
@@ -145,9 +154,12 @@ fn serve(relay: *Relay, io: Io, app: net.Stream) void {
     if (hint) |h| if (!h.fresh) {
         target.host = null;
     };
-    const upstream = dial.dialWithin(io, timeout, decision.verdict, target, &buffer) catch |err| {
+    const dialing = timing.now(io);
+    const dialed = dial.dialWithin(io, timeout, decision.verdict, target, &buffer);
+    timing.since(io, .relay_dial, dialing);
+    const upstream = dialed catch |err| {
         monitor.ended(io, seen, true);
-        return log.warn("{f}: {t}", .{ desc, err });
+        return log.warn("{f} (from port {d}): {t}", .{ desc, app.socket.address.getPort(), err });
     };
     defer upstream.stream.close(io);
     log.info("{f}", .{desc});

@@ -208,6 +208,13 @@ fn handle(c: *Control, io: Io, req: *const Request, body: []const u8, w: *Io.Wri
         try writeString(j, snap.config.source);
         try j.writeAll("}");
         break :blk .ok;
+    } else if (std.mem.eql(u8, api, "timing") and req.method == .GET) blk: {
+        try engine_mod.timing.writeJson(j);
+        break :blk .ok;
+    } else if (std.mem.eql(u8, api, "timing/reset") and req.method == .POST) blk: {
+        engine_mod.timing.reset();
+        try j.writeAll("{\"ok\":true}");
+        break :blk .ok;
     } else if (std.mem.eql(u8, api, "check") and req.method == .POST) blk: {
         try check(c.gpa, body, j);
         break :blk .ok;
