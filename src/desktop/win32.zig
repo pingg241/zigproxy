@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const windows = std.os.windows;
 const ui = @import("ui.zig");
 const App = @import("App.zig");
+const fonts = @import("fonts.zig");
 
 const W = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -131,6 +132,9 @@ extern "gdi32" fn DeleteObject(obj: HGDIOBJ) callconv(.winapi) BOOL;
 extern "gdi32" fn DeleteDC(dc: HDC) callconv(.winapi) BOOL;
 extern "gdi32" fn BitBlt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: DWORD) callconv(.winapi) BOOL;
 extern "gdi32" fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: DWORD, underline: DWORD, strike: DWORD, charset: DWORD, out_precision: DWORD, clip_precision: DWORD, quality: DWORD, pitch: DWORD, face: [*:0]const u16) callconv(.winapi) ?HGDIOBJ;
+extern "gdi32" fn AddFontMemResourceEx(data: *anyopaque, len: DWORD, reserved: ?*anyopaque, count: *DWORD) callconv(.winapi) ?HANDLE;
+extern "gdi32" fn SetTextAlign(dc: HDC, mode: UINT) callconv(.winapi) UINT;
+extern "gdi32" fn ExtTextOutW(dc: HDC, x: i32, y: i32, options: UINT, r: ?*const RECT, text: [*]const u16, len: UINT, dx: ?[*]const i32) callconv(.winapi) BOOL;
 extern "gdi32" fn GetTextExtentPoint32W(dc: HDC, text: [*]const u16, len: i32, size: *SIZE) callconv(.winapi) BOOL;
 extern "gdi32" fn SetBkMode(dc: HDC, mode: i32) callconv(.winapi) i32;
 extern "gdi32" fn SetTextColor(dc: HDC, color: DWORD) callconv(.winapi) DWORD;
@@ -276,19 +280,54 @@ fn rgb(c: ui.Color) DWORD {
 
 const font_count = ui.font_count;
 
-fn fontSpec(f: ui.Font) struct { face: [*:0]const u16, size: f32, weight: i32 } {
-    const sans = W("Microsoft YaHei UI");
-    const mono = W("Consolas");
-    return switch (f) {
-        .body => .{ .face = sans, .size = 13, .weight = 400 },
-        .body_bold => .{ .face = sans, .size = 13, .weight = 700 },
-        .small => .{ .face = sans, .size = 12, .weight = 400 },
-        .mono => .{ .face = mono, .size = 12.5, .weight = 400 },
-        .mono_bold => .{ .face = mono, .size = 14, .weight = 700 },
-        .figure => .{ .face = mono, .size = 28, .weight = 400 },
-        .index => .{ .face = mono, .size = 21, .weight = 400 },
-        .title => .{ .face = sans, .size = 17, .weight = 700 },
-    };
+/// For what the built-in fonts lack: Chinese.
+const cjk_face = W("Microsoft YaHei UI");
+
+const face_names = blk: {
+    @setEvalBranchQuota(20_000);
+    var out: [fonts.files.len][*:0]const u16 = undefined;
+    for (fonts.files, 0..) |f, i| out[i] = W(f.family);
+    break :blk out;
+};
+
+/// Makes the built-in fonts available to this process only.
+fn addFonts() void {
+    for (fonts.files) |f| {
+        var n: DWORD = 0;
+        _ = AddFontMemResourceEx(@ptrCast(@constCast(f.data.ptr)), @intCast(f.data.len), null, &n);
+    }
+}
+
+const TA_BASELINE: UINT = 24;
+const ETO_CLIPPED: UINT = 4;
+
+fn isHigh(u: u16) bool {
+    return u >= 0xD800 and u < 0xDC00;
+}
+
+/// Code units in the character at `i`.
+fn unitsAt(text: []const u16, i: usize) usize {
+    return if (isHigh(text[i]) and i + 1 < text.len) 2 else 1;
+}
+
+/// `n`, moved back so it does not split a surrogate pair.
+fn cut(text: []const u16, n: usize) usize {
+    return if (n > 0 and n < text.len and isHigh(text[n - 1])) n - 1 else n;
+}
+
+/// Whether the character at `i` needs the system's Chinese font.
+fn cjkAt(text: []const u16, i: usize) bool {
+    const u = text[i];
+    if (u >= 0xD800 and u < 0xE000) return true;
+    return !fonts.covers(u);
+}
+
+/// The end of the run of text in one font that starts at `i`.
+fn runEnd(text: []const u16, i: usize) usize {
+    const cjk = cjkAt(text, i);
+    var j = i;
+    while (j < text.len and cjkAt(text, j) == cjk) j += unitsAt(text, j);
+    return @min(j, text.len);
 }
 
 // ---------------------------------------------------------------- window ---
@@ -303,7 +342,11 @@ const Window = struct {
     width: i32 = 0,
     height: i32 = 0,
     scale: f32 = 1,
-    fonts: [font_count]?HGDIOBJ = @splat(null),
+    /// The built-in font for each kind of text and the Chinese one beside
+    /// it, in the light look and then the dark one.
+    fonts: [2][font_count]?HGDIOBJ = @splat(@splat(null)),
+    cjk: [2][font_count]?HGDIOBJ = @splat(@splat(null)),
+    sizes: [2][font_count]i32 = @splat(@splat(13)),
     measure_dc: HDC = undefined,
     tracking: bool = false,
     /// A frame is being built or its action run; input waits.
@@ -313,23 +356,45 @@ const Window = struct {
     fn setScale(w: *Window, dpi: UINT) void {
         w.scale = @as(f32, @floatFromInt(dpi)) / 96.0;
         w.u.scale = w.scale;
-        for (&w.fonts, 0..) |*f, i| {
-            if (f.*) |old| _ = DeleteObject(old);
-            const spec = fontSpec(@fromBackingInt(@intCast(i)));
-            const px: i32 = @intFromFloat(@round(spec.size * w.scale));
-            f.* = CreateFontW(-px, 0, 0, 0, spec.weight, 0, 0, 0, 1, 0, 0, 5, 0, spec.face);
+        for (&w.fonts, &w.cjk, &w.sizes, 0..) |*set, *cjk, *sizes, dark| {
+            for (set, cjk, sizes, 0..) |*f, *c, *size, i| {
+                if (f.*) |old| _ = DeleteObject(old);
+                if (c.*) |old| _ = DeleteObject(old);
+                const spec = fonts.spec(@fromBackingInt(@intCast(i)), dark == 1);
+                const px: i32 = @intFromFloat(@round(spec.size * w.scale));
+                size.* = px;
+                f.* = CreateFontW(-px, 0, 0, 0, spec.face.weight(), 0, 0, 0, 1, 0, 0, 5, 0, face_names[@backingInt(spec.face)]);
+                c.* = CreateFontW(-px, 0, 0, 0, if (spec.face.weight() >= 600) 700 else 400, 0, 0, 0, 1, 0, 0, 5, 0, cjk_face);
+            }
         }
+    }
+
+    fn look(w: *const Window) usize {
+        return @intFromBool(w.u.pal.dark);
+    }
+
+    /// The width of `text` in `font`, each run in its own font.
+    fn textWidth(w: *const Window, dc: HDC, font: ui.Font, text: []const u16) i32 {
+        const k = @backingInt(font);
+        var total: i32 = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const end = runEnd(text, i);
+            const f = if (cjkAt(text, i)) w.cjk[w.look()][k] else w.fonts[w.look()][k];
+            if (f) |ff| _ = SelectObject(dc, ff);
+            var size: SIZE = .{};
+            _ = GetTextExtentPoint32W(dc, text[i..end].ptr, @intCast(end - i), &size);
+            total += size.cx;
+            i = end;
+        }
+        return total;
     }
 
     fn measure(ctx: *anyopaque, font: ui.Font, s: []const u8) i32 {
         const w: *Window = @ptrCast(@alignCast(ctx));
         if (s.len == 0) return 0;
         var buf: [1024]u16 = undefined;
-        const text = widen(s, &buf);
-        if (w.fonts[@backingInt(font)]) |f| _ = SelectObject(w.measure_dc, f);
-        var size: SIZE = .{};
-        _ = GetTextExtentPoint32W(w.measure_dc, text.ptr, @intCast(text.len), &size);
-        return size.cx;
+        return w.textWidth(w.measure_dc, font, widen(s, &buf));
     }
 
     /// Runs frames until nothing changes, then has the window repainted.
@@ -383,7 +448,7 @@ const Window = struct {
     fn draw(w: *Window, dc: HDC) void {
         _ = SetBkMode(dc, TRANSPARENT);
         const brush = GetStockObject(DC_BRUSH) orelse return;
-        const old_font = if (w.fonts[0]) |f| SelectObject(dc, f) else null;
+        const old_font = if (w.fonts[0][0]) |f| SelectObject(dc, f) else null;
         defer if (old_font) |f| {
             _ = SelectObject(dc, f);
         };
@@ -420,31 +485,63 @@ const Window = struct {
     }
 
     fn drawText(w: *Window, dc: HDC, t: @FieldType(ui.Cmd, "text")) void {
-        if (t.text.len == 0) return;
+        if (t.text.len == 0 or t.r.w <= 0) return;
         var buf: [2048]u16 = undefined;
-        const text = widen(t.text, &buf);
-        if (w.fonts[@backingInt(t.font)]) |f| _ = SelectObject(dc, f);
-        _ = SetTextColor(dc, rgb(t.color));
-        var r = toRect(t.r);
-        const flags: UINT = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | switch (t.@"align") {
-            .left => @as(UINT, 0),
-            .center => DT_CENTER,
-            .right => DT_RIGHT,
+        var text = widen(t.text, buf[0 .. buf.len - 1]);
+        var tw = w.textWidth(dc, t.font, text);
+        if (tw > t.r.w) {
+            // Cut it with "…" where it no longer fits.
+            const dots = [_]u16{0x2026};
+            const dw = w.textWidth(dc, t.font, &dots);
+            // The longest prefix that still fits beside it, by halving:
+            // `lo` always fits, `hi` never does.
+            var lo: usize = 0;
+            var hi: usize = text.len;
+            while (hi - lo > 1) {
+                var mid = cut(text, lo + (hi - lo) / 2);
+                if (mid <= lo) mid = lo + unitsAt(text, lo);
+                if (mid >= hi) break;
+                if (w.textWidth(dc, t.font, text[0..mid]) + dw <= t.r.w) lo = mid else hi = mid;
+            }
+            const n = lo;
+            buf[n] = dots[0];
+            text = buf[0 .. n + 1];
+            tw = w.textWidth(dc, t.font, text);
+        }
+        const shown_w = @min(tw, t.r.w);
+        var x = switch (t.@"align") {
+            .left => t.r.x,
+            .center => t.r.x + @divTrunc(t.r.w - shown_w, 2),
+            .right => t.r.right() - shown_w,
         };
-        _ = DrawTextW(dc, text.ptr, @intCast(text.len), &r, flags);
+        const k = @backingInt(t.font);
+        const size = w.sizes[w.look()][k];
+        // Baselines line up, so two fonts on one row agree.
+        const base = fonts.baseline(t.r.y, t.r.h, size);
+        _ = SetTextAlign(dc, TA_BASELINE);
+        _ = SetTextColor(dc, rgb(t.color));
+        const clip = toRect(t.r);
+        var i: usize = 0;
+        while (i < text.len) {
+            const end = runEnd(text, i);
+            const f = if (cjkAt(text, i)) w.cjk[w.look()][k] else w.fonts[w.look()][k];
+            if (f) |ff| _ = SelectObject(dc, ff);
+            _ = ExtTextOutW(dc, x, base, ETO_CLIPPED, &clip, text[i..end].ptr, @intCast(end - i), null);
+            var sz: SIZE = .{};
+            _ = GetTextExtentPoint32W(dc, text[i..end].ptr, @intCast(end - i), &sz);
+            x += sz.cx;
+            i = end;
+        }
         if (t.strike) {
-            var size: SIZE = .{};
-            _ = GetTextExtentPoint32W(dc, text.ptr, @intCast(text.len), &size);
-            const tw = @min(size.cx, t.r.w);
             const x0 = switch (t.@"align") {
                 .left => t.r.x,
-                .center => t.r.x + @divTrunc(t.r.w - tw, 2),
-                .right => t.r.right() - tw,
+                .center => t.r.x + @divTrunc(t.r.w - shown_w, 2),
+                .right => t.r.right() - shown_w,
             };
-            const y = t.r.y + @divTrunc(t.r.h, 2) + 1;
             _ = SetDCBrushColor(dc, rgb(t.color));
             const brush = GetStockObject(DC_BRUSH) orelse return;
-            _ = FillRect(dc, &toRect(.{ .x = x0, .y = y, .w = tw, .h = @max(1, w.u.px(1)) }), brush);
+            const y = base - @divTrunc(size * 30, 100);
+            _ = FillRect(dc, &toRect(.{ .x = x0, .y = y, .w = shown_w, .h = @max(1, w.u.px(1)) }), brush);
         }
     }
 
@@ -788,12 +885,18 @@ pub fn run(gpa: Allocator, io: Io) !u8 {
             .log = try std.fmt.allocPrint(arena, "{s}\\zigproxy.log", .{state_dir}),
         },
     };
+    addFonts();
     win.measure_dc = CreateCompatibleDC(null) orelse return error.NoDeviceContext;
     defer _ = DeleteDC(win.measure_dc);
     win.u = .init(gpa, .{ .ctx = &win, .width = Window.measure });
     defer win.u.deinit();
-    defer for (win.fonts) |f| if (f) |font| {
-        _ = DeleteObject(font);
+    defer for (win.fonts, win.cjk) |set, cjk| {
+        for (set) |f| if (f) |font| {
+            _ = DeleteObject(font);
+        };
+        for (cjk) |f| if (f) |font| {
+            _ = DeleteObject(font);
+        };
     };
 
     win.app = try App.init(gpa, io, win.launcher.host(), .{
@@ -845,4 +948,12 @@ test "text crosses between UTF-8 and UTF-16" {
     try std.testing.expectEqualSlices(u16, &.{ 'a', 0xFFFD, 'b' }, widen("a\xffb", &wide));
     try std.testing.expectEqualStrings("\u{FFFD}", narrow(&.{0xD800}, &back));
     try std.testing.expectEqual(0x0C41C2, rgb(0xC2410C));
+}
+
+test "a cut never splits a surrogate pair" {
+    const s = [_]u16{ 'a', 0xD83D, 0xDE00, 'b' };
+    try std.testing.expectEqual(@as(usize, 1), cut(&s, 1));
+    try std.testing.expectEqual(@as(usize, 1), cut(&s, 2));
+    try std.testing.expectEqual(@as(usize, 3), cut(&s, 3));
+    try std.testing.expectEqual(@as(usize, 4), cut(&s, 4));
 }

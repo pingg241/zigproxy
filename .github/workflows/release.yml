@@ -116,7 +116,7 @@ jobs:
         if: steps.validate.outputs.build == 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev
+          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev libfontconfig-dev
 
       - name: Build and verify release packages
         if: steps.validate.outputs.build == 'true'
@@ -211,6 +211,42 @@ jobs:
             throw 'The CLI is missing from the Windows archive.'
           }
           ./ci/windows-desktop-smoke.ps1 -AppPath "unpacked/$name/zigproxy-app.exe"
+
+  # Pictures of the packaged app with sample connections, for checking the
+  # look by eye. Kept apart from the smoke test: a failed picture does not
+  # hold up the release.
+  windows-release-screenshots:
+    needs: package
+    if: needs.package.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: release-dist
+      - name: Show the extracted app with sample connections in both looks
+        env:
+          TAG: ${{ needs.package.outputs.tag }}
+        shell: pwsh
+        run: |
+          $name = 'zigproxy-' + $env:TAG.Substring(1) + '-x86_64-windows'
+          Expand-Archive -LiteralPath "release-dist/$name.zip" -DestinationPath unpacked
+          ./ci/windows-desktop-sample.ps1 -AppPath "unpacked/$name/zigproxy-app.exe" -OutDir shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zigproxy-windows-release-screenshots
+          path: shots
+          if-no-files-found: warn
+          retention-days: 7
 
   publish:
     if: needs.package.outputs.publish == 'true'

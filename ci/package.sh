@@ -56,9 +56,9 @@ for pair in "${targets[@]}"; do
   esac
   cp "$work/$target/bin/$exe" README.md LICENSE "$work/$name/"
   case $target in
-    *windows*) cp "$work/$target/bin/zigproxy-app.exe" "$work/$name/" ;;
+    *windows*) cp "$work/$target/bin/zigproxy-app.exe" src/desktop/fonts/OFL-*.txt "$work/$name/" ;;
     *linux-gnu)
-      cp "$work/$target/bin/zigproxy-app" "$work/$name/"
+      cp "$work/$target/bin/zigproxy-app" src/desktop/fonts/OFL-*.txt "$work/$name/"
       cp "$work/$target/share/applications/zigproxy.desktop" "$work/$name/"
       ;;
   esac

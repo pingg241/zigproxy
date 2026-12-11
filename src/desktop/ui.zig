@@ -406,6 +406,44 @@ pub const Ui = struct {
         return u.measurer.width(u.measurer.ctx, font, s);
     }
 
+    /// A magnifying glass, 14 px, starting at `x` and centred on `cy`.
+    pub fn magnifier(u: *Ui, x: i32, cy: i32, color: Color) void {
+        // A ring of twelve strokes, then the handle.
+        const ring = [_][2]f32{
+            .{ 1.0, 0.0 },
+            .{ 0.866, 0.5 },
+            .{ 0.5, 0.866 },
+            .{ 0.0, 1.0 },
+            .{ -0.5, 0.866 },
+            .{ -0.866, 0.5 },
+            .{ -1.0, 0.0 },
+            .{ -0.866, -0.5 },
+            .{ -0.5, -0.866 },
+            .{ 0.0, -1.0 },
+            .{ 0.5, -0.866 },
+            .{ 0.866, -0.5 },
+        };
+        const sc: f32 = u.scale;
+        const rad: f32 = 4.6 * sc;
+        const ox: f32 = @as(f32, @floatFromInt(x)) + 6.0 * sc;
+        const oy: f32 = @as(f32, @floatFromInt(cy)) - 1.0 * sc;
+        const w = @max(1, u.px(1));
+        for (ring, 0..) |a, i| {
+            const b = ring[(i + 1) % ring.len];
+            u.line(
+                @intFromFloat(@round(ox + a[0] * rad)),
+                @intFromFloat(@round(oy + a[1] * rad)),
+                @intFromFloat(@round(ox + b[0] * rad)),
+                @intFromFloat(@round(oy + b[1] * rad)),
+                color,
+                w,
+            );
+        }
+        const h0 = 3.4 * sc;
+        const h1 = 7.6 * sc;
+        u.line(@intFromFloat(@round(ox + h0)), @intFromFloat(@round(oy + h0)), @intFromFloat(@round(ox + h1)), @intFromFloat(@round(oy + h1)), color, @max(2, u.px(1.6)));
+    }
+
     /// The mark that shows where traffic went: a filled square for a proxy,
     /// an outline for direct, a struck-through outline for blocked.
     pub fn routeMark(u: *Ui, x: i32, cy: i32, verdict: enum { proxy, direct, block }) void {
@@ -534,6 +572,8 @@ pub const Ui = struct {
 
     pub const FieldStyle = struct {
         placeholder: []const u8 = "",
+        /// A magnifying glass at the start: a search field.
+        search: bool = false,
         mono: bool = false,
         secret: bool = false,
         /// Drawn as a boxed field instead of an underline.
@@ -562,7 +602,9 @@ pub const Ui = struct {
 
         const font: Font = if (style.mono) .mono else .body;
         const pad = if (style.boxed) u.px(8) else 0;
-        const inner: Rect = .{ .x = r.x + pad, .y = r.y, .w = r.w - 2 * pad, .h = r.h };
+        const lead = if (style.search) u.px(22) else 0;
+        if (style.search) u.magnifier(r.x + pad, r.y + @divTrunc(r.h, 2), p.muted);
+        const inner: Rect = .{ .x = r.x + pad + lead, .y = r.y, .w = r.w - 2 * pad - lead, .h = r.h };
         var shown = t.slice();
         var caret_bytes = t.caret;
         if (style.secret) {
