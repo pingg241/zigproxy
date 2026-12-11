@@ -20,6 +20,8 @@ on:
       - '.github/workflows/release.yml'
       - 'ci/package.sh'
       - 'ci/*desktop-smoke*'
+      - 'ci/windows-desktop-sample*'
+      - 'ci/sample/**'
       - 'build.zig.zon'
 
 permissions: {}
@@ -219,7 +221,7 @@ jobs:
     needs: package
     if: needs.package.outputs.build == 'true'
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     continue-on-error: true
     permissions:
       contents: read
@@ -232,14 +234,34 @@ jobs:
         with:
           name: release-packages
           path: release-dist
-      - name: Show the extracted app with sample connections in both looks
+      - name: Unpack the app and make the screen big enough for the window
         env:
           TAG: ${{ needs.package.outputs.tag }}
         shell: pwsh
         run: |
           $name = 'zigproxy-' + $env:TAG.Substring(1) + '-x86_64-windows'
           Expand-Archive -LiteralPath "release-dist/$name.zip" -DestinationPath unpacked
-          ./ci/windows-desktop-sample.ps1 -AppPath "unpacked/$name/zigproxy-app.exe" -OutDir shots
+          "APP=unpacked/$name/zigproxy-app.exe" | Add-Content -LiteralPath $env:GITHUB_ENV
+          # The runner's screen starts at 1024x768. The window at 150% needs
+          # about 1860x1230 pixels, so ask for a tall mode first.
+          foreach ($mode in @(2560, 1600), @(2560, 1440), @(1920, 1200), @(1920, 1080)) {
+            try {
+              Set-DisplayResolution -Width $mode[0] -Height $mode[1] -Force
+              Start-Sleep -Seconds 2
+              break
+            } catch {
+              Write-Host "No $($mode[0])x$($mode[1]): $($_.Exception.Message)"
+            }
+          }
+      - name: Show the app with sample connections at 100%
+        shell: pwsh
+        run: ./ci/windows-desktop-sample.ps1 -AppPath $env:APP -OutDir shots/100
+      # Whether this throwaway machine can be set to 150% at all is part of
+      # what this step finds out, so a failure here is a finding, not an error.
+      - name: Try the same at 150%
+        continue-on-error: true
+        shell: pwsh
+        run: ./ci/windows-desktop-sample.ps1 -AppPath $env:APP -OutDir shots/150 -TryScale 150
       - uses: actions/upload-artifact@v4
         if: always()
         with:
