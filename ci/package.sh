@@ -6,6 +6,7 @@
 # The Windows package includes the native app, but not WinDivert.
 # Linux keeps its portable musl CLI and offers a separate glibc desktop bundle.
 set -euo pipefail
+export LC_ALL=C TZ=UTC
 out=${1:-dist}
 version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
 [ -n "$version" ] || { echo "no version in build.zig.zon" >&2; exit 1; }

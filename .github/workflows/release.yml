@@ -112,11 +112,11 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - name: Install Linux desktop and smoke dependencies
+      - name: Install Linux desktop build dependencies
         if: steps.validate.outputs.build == 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev xvfb x11-utils imagemagick fonts-noto-cjk
+          sudo apt-get install -y -qq libx11-dev libcairo2-dev libpango1.0-dev
 
       - name: Build and verify release packages
         if: steps.validate.outputs.build == 'true'
@@ -129,21 +129,13 @@ jobs:
           test "$(wc -l < release-dist/SHA256SUMS)" -eq 6
           name="zigproxy-${TAG#v}"
           tar -xzf "release-dist/$name-x86_64-linux.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/$name-x86_64-linux/zigproxy" version
+          test "$("$RUNNER_TEMP/$name-x86_64-linux/zigproxy" version)" = "zigproxy ${TAG#v}"
           tar -xzf "release-dist/$name-x86_64-linux-desktop.tar.gz" -C "$RUNNER_TEMP"
           test -s "$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy.desktop"
-          "$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy" version
+          test "$("$RUNNER_TEMP/$name-x86_64-linux-desktop/zigproxy" version)" = "zigproxy ${TAG#v}"
           if [[ "$PUBLISH" == true ]]; then
             cp ".github/release-notes/$TAG.md" release-dist/release-notes.md
           fi
-
-      - name: Open the extracted Linux desktop app in both themes
-        if: steps.validate.outputs.build == 'true'
-        env:
-          TAG: ${{ steps.validate.outputs.tag }}
-        run: |
-          APP="$RUNNER_TEMP/zigproxy-${TAG#v}-x86_64-linux-desktop/zigproxy-app" \
-            xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-smoke.sh "$RUNNER_TEMP/release-shots"
 
       - uses: actions/upload-artifact@v4
         if: steps.validate.outputs.build == 'true'
@@ -152,6 +144,35 @@ jobs:
           path: release-dist/
           if-no-files-found: error
           retention-days: 3
+
+  linux-release-smoke:
+    needs: package
+    if: needs.package.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: release-dist
+      - name: Install Linux desktop runtime and smoke tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-6 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 xvfb x11-utils imagemagick fonts-noto-cjk
+      - name: Open the app from the extracted release in both themes
+        env:
+          TAG: ${{ needs.package.outputs.tag }}
+        run: |
+          name="zigproxy-${TAG#v}-x86_64-linux-desktop"
+          tar -xzf "release-dist/$name.tar.gz" -C "$RUNNER_TEMP"
+          APP="$RUNNER_TEMP/$name/zigproxy-app" \
+            xvfb-run -a -s "-screen 0 1440x960x24" ci/linux-desktop-smoke.sh "$RUNNER_TEMP/release-shots"
 
   windows-release-smoke:
     needs: package
@@ -183,7 +204,7 @@ jobs:
 
   publish:
     if: needs.package.outputs.publish == 'true'
-    needs: [package, windows-release-smoke]
+    needs: [package, linux-release-smoke, windows-release-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
