@@ -382,14 +382,11 @@ try {
       $tag = "dpi$dpi"
       $w = Placement $hwnd
       Say "${look}: as opened, $($w.Text)"
-      # Keep the window on top so the desktop picture shows it, and move it
-      # into the work area's corner when it hangs out of it. Moving does not
-      # change its size or DPI.
-      $flags = 0x0001 -bor 0x0010 # SWP_NOSIZE | SWP_NOACTIVATE
-      if ($w.Inside) { $flags = $flags -bor 0x0002 } # SWP_NOMOVE
-      [void][Win]::SetWindowPos($hwnd, [IntPtr](-1), $w.Work.Left, $w.Work.Top, 0, 0, $flags) # HWND_TOPMOST
+      # Keep the window on top so the desktop picture shows it. It stays
+      # where and as big as the app opened it: a window that does not fit the
+      # work area is the app's fault, and moving it here would hide that.
+      [void][Win]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0010) # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
       Start-Sleep -Milliseconds 800
-      if (-not $w.Inside) { Say "${look}: moved to the work area's corner, $((Placement $hwnd).Text)" }
 
       $bitmap = Capture $hwnd
       $size = "$($bitmap.Width)x$($bitmap.Height)"
@@ -401,6 +398,7 @@ try {
       $screen.Dispose()
       Say "${look}: window DPI $dpi ($([math]::Round($s * 100))%), client $size, saved $(Split-Path -Leaf $file) and the desktop's view of it"
       if ($at -lt 0) { throw "No selected tab found on the connections page (DPI $dpi)." }
+      if (-not $w.Inside) { throw "The app opened its window partly outside the work area at DPI ${dpi}: $($w.Text)" }
       if ($TryScale -gt 0 -and $dpi -ne [int]($TryScale * 96 / 100)) {
         throw "The window has DPI $dpi, not the $([int]($TryScale * 96 / 100)) that ${TryScale}% gives."
       }
