@@ -242,16 +242,22 @@ jobs:
           $name = 'zigproxy-' + $env:TAG.Substring(1) + '-x86_64-windows'
           Expand-Archive -LiteralPath "release-dist/$name.zip" -DestinationPath unpacked
           "APP=unpacked/$name/zigproxy-app.exe" | Add-Content -LiteralPath $env:GITHUB_ENV
-          # The runner's screen starts at 1024x768. The window at 150% needs
-          # about 1860x1230 pixels, so ask for a tall mode first.
+          # The runner's screen starts at 1024x768, where Windows offers no
+          # scale above 125%, and the window at 150% needs about 1860x1230
+          # pixels. Ask for the tallest mode the display takes:
+          # Set-DisplayResolution only prints a note when it can't, so read
+          # the mode back after each try.
           foreach ($mode in @(2560, 1600), @(2560, 1440), @(1920, 1200), @(1920, 1080)) {
             try {
-              Set-DisplayResolution -Width $mode[0] -Height $mode[1] -Force
-              Start-Sleep -Seconds 2
-              break
+              Set-DisplayResolution -Width $mode[0] -Height $mode[1] -Force | Out-Null
             } catch {
               Write-Host "No $($mode[0])x$($mode[1]): $($_.Exception.Message)"
             }
+            Start-Sleep -Seconds 2
+            $card = Get-CimInstance Win32_VideoController | Select-Object -First 1
+            $now = "$($card.CurrentHorizontalResolution)x$($card.CurrentVerticalResolution)"
+            Write-Host "Asked for $($mode[0])x$($mode[1]), the screen is $now"
+            if ($card.CurrentHorizontalResolution -eq $mode[0] -and $card.CurrentVerticalResolution -eq $mode[1]) { break }
           }
       - name: Show the app with sample connections at 100%
         shell: pwsh
