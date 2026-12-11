@@ -203,7 +203,7 @@ function UnderlineStart([System.Drawing.Bitmap] $bitmap, [double] $s) {
 function Box($r) { "($($r.Left),$($r.Top))-($($r.Right),$($r.Bottom))" }
 
 # Where the window, its client area and the work area are, in screen pixels.
-function Where([IntPtr] $hwnd) {
+function Placement([IntPtr] $hwnd) {
   $rect = New-Object Win+RECT
   [void][Win]::GetWindowRect($hwnd, [ref]$rect)
   $client = New-Object Win+RECT
@@ -219,7 +219,7 @@ function Where([IntPtr] $hwnd) {
 # The same client area as the desktop shows it, for comparing with what
 # PrintWindow gave: parts off the screen come out black here.
 function CaptureScreen([IntPtr] $hwnd) {
-  $w = Where $hwnd
+  $w = Placement $hwnd
   $bitmap = New-Object System.Drawing.Bitmap $w.Width, $w.Height
   $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
   $graphics.Clear([System.Drawing.Color]::Black)
@@ -380,7 +380,7 @@ try {
       $dpi = [Win]::GetDpiForWindow($hwnd)
       $s = $dpi / 96.0
       $tag = "dpi$dpi"
-      $w = Where $hwnd
+      $w = Placement $hwnd
       Say "${look}: as opened, $($w.Text)"
       # Keep the window on top so the desktop picture shows it, and move it
       # into the work area's corner when it hangs out of it. Moving does not
@@ -389,7 +389,7 @@ try {
       if ($w.Inside) { $flags = $flags -bor 0x0002 } # SWP_NOMOVE
       [void][Win]::SetWindowPos($hwnd, [IntPtr](-1), $w.Work.Left, $w.Work.Top, 0, 0, $flags) # HWND_TOPMOST
       Start-Sleep -Milliseconds 800
-      if (-not $w.Inside) { Say "${look}: moved to the work area's corner, $((Where $hwnd).Text)" }
+      if (-not $w.Inside) { Say "${look}: moved to the work area's corner, $((Placement $hwnd).Text)" }
 
       $bitmap = Capture $hwnd
       $size = "$($bitmap.Width)x$($bitmap.Height)"
