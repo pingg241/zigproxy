@@ -3,7 +3,8 @@
 # a folder with the program, README.md and LICENSE, plus SHA256SUMS. The
 # version is build.zig.zon's. Archives are reproducible: entries sorted,
 # owners and times fixed (to the last commit's, or SOURCE_DATE_EPOCH).
-# WinDivert is not bundled; the README says where to get it.
+# The Windows package includes the native app, but not WinDivert.
+# Linux keeps its portable musl CLI and offers a separate glibc desktop bundle.
 set -euo pipefail
 out=${1:-dist}
 version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
@@ -19,6 +20,7 @@ targets=(
   x86_64-macos:x86_64-macos
   aarch64-macos:aarch64-macos
   x86_64-windows:x86_64-windows
+  x86_64-linux-gnu:x86_64-linux-desktop
 )
 
 mkdir -p -- "$out"
@@ -40,6 +42,13 @@ for pair in "${targets[@]}"; do
     *) exe=zigproxy ;;
   esac
   cp "$work/$target/bin/$exe" README.md LICENSE "$work/$name/"
+  case $target in
+    *windows*) cp "$work/$target/bin/zigproxy-app.exe" "$work/$name/" ;;
+    *linux-gnu)
+      cp "$work/$target/bin/zigproxy-app" "$work/$name/"
+      cp "$work/$target/share/applications/zigproxy.desktop" "$work/$name/"
+      ;;
+  esac
   touch -d "$stamp" "$work/$name" "$work/$name"/*
   case $target in
     *windows*) (cd "$work" && zip -qrX "$out/$name.zip" "$name") ;;
