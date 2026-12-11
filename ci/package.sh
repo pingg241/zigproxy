@@ -36,7 +36,19 @@ trap 'rm -rf "$work"' EXIT
 for pair in "${targets[@]}"; do
   target=${pair%%:*}
   name=zigproxy-$version-${pair##*:}
-  zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true --prefix "$work/$target"
+  build_args=(-Doptimize=ReleaseSafe -Dstrip=true --prefix "$work/$target")
+  if [[ "$target" == x86_64-linux-gnu ]]; then
+    # A native target discovers the host's glibc and desktop library paths.
+    # A fully specified target is treated as cross-compiling even on x64 Linux.
+    if [[ "$(uname -sm)" != "Linux x86_64" ]] || ! getconf GNU_LIBC_VERSION >/dev/null; then
+      echo "The desktop package needs an x86_64 glibc Linux build host" >&2
+      exit 1
+    fi
+    build_args+=(-Dcpu=baseline)
+  else
+    build_args+=("-Dtarget=$target")
+  fi
+  zig build "${build_args[@]}"
   mkdir "$work/$name"
   case $target in
     *windows*) exe=zigproxy.exe ;;
