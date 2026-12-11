@@ -12,6 +12,9 @@
 #   powershell -ExecutionPolicy Bypass -File ci\windows-desktop-sample.ps1 -AppPath path\to\zigproxy-app.exe
 # The pictures and dpi.txt land in .\zigproxy-shots. dpi.txt records the
 # DPI the window really had (96 is 100%, 144 is 150%).
+# Each page is saved twice: from the window itself (PrintWindow) and as the
+# desktop shows it (*-screen.png), and dpi.txt also records where the window,
+# its client area and the work area were.
 #
 # -TryScale is for throwaway GitHub Actions machines only and refuses to run
 # anywhere else: it changes the main display's scale for the run, checks that
@@ -40,6 +43,27 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int Size; public RECT Monitor; public RECT Work; public uint Flags; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfoW(IntPtr monitor, ref MONITORINFO info);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+
+  public static MONITORINFO Monitor(IntPtr hwnd) {
+    MONITORINFO info = new MONITORINFO();
+    info.Size = Marshal.SizeOf(typeof(MONITORINFO));
+    GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref info); // MONITOR_DEFAULTTONEAREST
+    return info;
+  }
+
+  public static POINT ClientOrigin(IntPtr hwnd) {
+    POINT p = new POINT();
+    ClientToScreen(hwnd, ref p);
+    return p;
+  }
 
   public static void Click(IntPtr hwnd, int x, int y) {
     IntPtr lp = (IntPtr)((y << 16) | (x & 0xFFFF));
@@ -174,6 +198,34 @@ function UnderlineStart([System.Drawing.Bitmap] $bitmap, [double] $s) {
     if ($d -gt 90) { return $x }
   }
   return -1
+}
+
+function Box($r) { "($($r.Left),$($r.Top))-($($r.Right),$($r.Bottom))" }
+
+# Where the window, its client area and the work area are, in screen pixels.
+function Where([IntPtr] $hwnd) {
+  $rect = New-Object Win+RECT
+  [void][Win]::GetWindowRect($hwnd, [ref]$rect)
+  $client = New-Object Win+RECT
+  [void][Win]::GetClientRect($hwnd, [ref]$client)
+  $origin = [Win]::ClientOrigin($hwnd)
+  $work = ([Win]::Monitor($hwnd)).Work
+  $inside = $rect.Left -ge $work.Left -and $rect.Top -ge $work.Top -and $rect.Right -le $work.Right -and $rect.Bottom -le $work.Bottom
+  $text = "window $(Box $rect), client at ($($origin.X),$($origin.Y)) size $($client.Right)x$($client.Bottom), work area $(Box $work)"
+  if (-not $inside) { $text += ', the window does not fit inside the work area' }
+  return [pscustomobject]@{ Rect = $rect; Origin = $origin; Width = $client.Right; Height = $client.Bottom; Work = $work; Inside = $inside; Text = $text }
+}
+
+# The same client area as the desktop shows it, for comparing with what
+# PrintWindow gave: parts off the screen come out black here.
+function CaptureScreen([IntPtr] $hwnd) {
+  $w = Where $hwnd
+  $bitmap = New-Object System.Drawing.Bitmap $w.Width, $w.Height
+  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+  $graphics.Clear([System.Drawing.Color]::Black)
+  $graphics.CopyFromScreen($w.Origin.X, $w.Origin.Y, 0, 0, $bitmap.Size)
+  $graphics.Dispose()
+  return $bitmap
 }
 
 function Save([System.Drawing.Bitmap] $bitmap, [string] $name) {
@@ -328,12 +380,26 @@ try {
       $dpi = [Win]::GetDpiForWindow($hwnd)
       $s = $dpi / 96.0
       $tag = "dpi$dpi"
+      $w = Where $hwnd
+      Say "${look}: as opened, $($w.Text)"
+      # Keep the window on top so the desktop picture shows it, and move it
+      # into the work area's corner when it hangs out of it. Moving does not
+      # change its size or DPI.
+      $flags = 0x0001 -bor 0x0010 # SWP_NOSIZE | SWP_NOACTIVATE
+      if ($w.Inside) { $flags = $flags -bor 0x0002 } # SWP_NOMOVE
+      [void][Win]::SetWindowPos($hwnd, [IntPtr](-1), $w.Work.Left, $w.Work.Top, 0, 0, $flags) # HWND_TOPMOST
+      Start-Sleep -Milliseconds 800
+      if (-not $w.Inside) { Say "${look}: moved to the work area's corner, $((Where $hwnd).Text)" }
+
       $bitmap = Capture $hwnd
       $size = "$($bitmap.Width)x$($bitmap.Height)"
       $at = UnderlineStart $bitmap $s
       $file = Save $bitmap "windows-$look-1-connections-$tag.png"
       $bitmap.Dispose()
-      Say "${look}: window DPI $dpi ($([math]::Round($s * 100))%), client $size, saved $(Split-Path -Leaf $file)"
+      $screen = CaptureScreen $hwnd
+      [void](Save $screen "windows-$look-1-connections-$tag-screen.png")
+      $screen.Dispose()
+      Say "${look}: window DPI $dpi ($([math]::Round($s * 100))%), client $size, saved $(Split-Path -Leaf $file) and the desktop's view of it"
       if ($at -lt 0) { throw "No selected tab found on the connections page (DPI $dpi)." }
       if ($TryScale -gt 0 -and $dpi -ne [int]($TryScale * 96 / 100)) {
         throw "The window has DPI $dpi, not the $([int]($TryScale * 96 / 100)) that ${TryScale}% gives."
@@ -345,6 +411,9 @@ try {
         $n = if ($page -eq 'rules') { 2 } else { 3 }
         $file = Save $next[0] "windows-$look-$n-$page-$tag.png"
         $next[0].Dispose()
+        $screen = CaptureScreen $hwnd
+        [void](Save $screen "windows-$look-$n-$page-$tag-screen.png")
+        $screen.Dispose()
         Say "${look}: saved $(Split-Path -Leaf $file)"
       }
     } finally {
