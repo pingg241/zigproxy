@@ -286,15 +286,19 @@ What this shows:
   SOCKS5 proxy itself. The cost is the relay's extra copy through user
   space; the eBPF redirect adds little.
 - On Windows, a new connection through zigproxy takes about 1.3 ms
-  (`direct`) to 2.2 ms (SOCKS5). It used to take about 20 ms, almost all
-  of it spent reading the system's TCP table twice to learn which program
-  opened the connection; zigproxy now learns that from WinDivert's
-  connect() reports. zigproxy's own timing, at `GET /api/timing` on the
-  control interface, shows what is left: about 45 µs per connection to
-  read the program's path, and the time to connect onward.
-- On Windows, bulk transfers still run at a fifteenth to a thirtieth of
-  direct. Every packet goes through WinDivert to user space and back; that
-  path is the next thing to measure.
+  (`direct`) to 2.2 ms (SOCKS5). An earlier run, on a different runner
+  (AMD EPYC), measured about 20 ms; zigproxy's own timing then showed it
+  spent most of that reading the system's TCP table twice to learn which
+  program opened the connection, and zigproxy now learns that from
+  WinDivert's connect() reports instead. The two runs are separate
+  observations on different machines, not a measured speed-up. The same
+  timing, at `GET /api/timing` on the control interface, shows what is
+  left: about 45 µs per connection to read the program's path, and the
+  time to connect onward.
+- On Windows, bulk transfers through zigproxy still get only 3% to 7% of
+  direct under the `direct` rule and 2% to 5% through SOCKS5, depending
+  on the test. Every packet goes through WinDivert to user space and
+  back; that path is the next thing to measure.
 - On Windows, zigproxy now starts each thread with 256 KiB of committed
   stack instead of 16 MiB, so it is no longer limited to about 500 held
   connections. It also keeps clear, for two minutes after it starts, the
